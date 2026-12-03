@@ -191,7 +191,12 @@ internal static class Program
             try { await probe.ConnectAsync(shortTimeout.Token); return; } catch { }
         }
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Cannot locate bridge executable");
-        var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
+        var start = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = Path.GetDirectoryName(executable) ?? AppContext.BaseDirectory,
+        };
         start.ArgumentList.Add("--serve");
         _ = Process.Start(start);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
@@ -207,6 +212,7 @@ internal static class Program
 
     private static async Task<int> RunWebBridgeServerAsync()
     {
+        try { Directory.SetCurrentDirectory(AppContext.BaseDirectory); } catch { }
         using var instanceGuard = new Mutex(false, @"Local\mpv-lazy-chrome-cookie-bridge-v2", out var isFirstInstance);
         if (!isFirstInstance) return 0;
         using var cancellation = new CancellationTokenSource();
@@ -423,7 +429,15 @@ internal static class Program
         WorkspaceRoot(), "portable_config", "tools", "chrome_cookie_bridge", "ytdlp_memory_wrapper.py");
     private static async Task<int> RelayProcessAsync(string executable, IReadOnlyList<string> arguments, string? input)
     {
-        var start = new ProcessStartInfo(executable) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = input is not null, CreateNoWindow = true };
+        var start = new ProcessStartInfo(executable)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            RedirectStandardInput = input is not null,
+            CreateNoWindow = true,
+            WorkingDirectory = WorkspaceRoot(),
+        };
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start helper process");
         var stdout = process.StandardOutput.BaseStream.CopyToAsync(Console.OpenStandardOutput());

@@ -16,6 +16,8 @@ end
 -- [[ /TEMP-DEBUG ]]
 
 local mpv_path
+local mpv_async_id = nil
+local parent_watchdog_path = mp.command_native({"normalize-path", mp.command_native({"expand-path", "~~/scripts/thumb_engine/parent_watchdog.lua"})})
 local ffmpeg_path
 local client_script = [=[
 #!/usr/bin/env bash
@@ -188,6 +190,11 @@ local function spawn_mpv(time)
 	if os_name == "windows" then
 		table.insert(args, "--media-controls=no")
 		table.insert(args, "--input-ipc-server="..options.socket)
+		local ppid = mp.utils.getpid()
+		if ppid and ppid > 0 and mp.utils.file_info(parent_watchdog_path) then
+			table.insert(args, "--script="..parent_watchdog_path)
+			table.insert(args, "--script-opts=thumb_parent_watchdog-ppid="..tostring(ppid))
+		end
 	elseif not state.script_written then
 		local client_script_path = options.socket..".run"
 		local script = io.open(client_script_path, "w+")
@@ -216,8 +223,12 @@ local function spawn_mpv(time)
 	state.spawned = true
 	state.spawn_waiting = true
 
-	M.subprocess(args, true,
+	local async_id
+	async_id = M.subprocess(args, true,
 		function(success, result)
+			if mpv_async_id == async_id then
+				mpv_async_id = nil
+			end
 			dbg("subprocess done success=" .. tostring(success) .. " status=" .. tostring(result and result.status))
 			if success == false or (result.status ~= 0 and result.status ~= -2) then
 				state.spawned = false
@@ -233,6 +244,7 @@ local function spawn_mpv(time)
 			end
 		end
 	)
+	mpv_async_id = async_id
 end
 
 local function spawn_ffmpeg(time)
@@ -583,38 +595,53 @@ end
 -- =============================================================================
 
 local function run_mpv(command)
-	if not state.spawned then return end
+	local is_quit = (command == "quit")
+	if not state.spawned and not (is_quit and mpv_async_id) then return end
 
-	if options.direct_io then
-		local hPipe = winapi.C.CreateFileW(winapi.socket_wc, winapi.GENERIC_WRITE, 0, nil, winapi.OPEN_EXISTING, winapi._createfile_pipe_flags, nil)
-		if hPipe ~= winapi.INVALID_HANDLE_VALUE then
-			local buf = command .. "\n"
-			winapi.C.SetNamedPipeHandleState(hPipe, winapi.PIPE_NOWAIT, nil, nil)
-			winapi.C.WriteFile(hPipe, buf, #buf + 1, winapi._lpNumberOfBytesWritten, nil)
-			winapi.C.CloseHandle(hPipe)
+	if state.spawned then
+		if options.direct_io then
+			local hPipe = winapi.C.CreateFileW(winapi.socket_wc, winapi.GENERIC_WRITE, 0, nil, winapi.OPEN_EXISTING, winapi._createfile_pipe_flags, nil)
+			if hPipe ~= winapi.INVALID_HANDLE_VALUE then
+				local buf = command .. "\n"
+				winapi.C.SetNamedPipeHandleState(hPipe, winapi.PIPE_NOWAIT, nil, nil)
+				winapi.C.WriteFile(hPipe, buf, #buf + 1, winapi._lpNumberOfBytesWritten, nil)
+				winapi.C.CloseHandle(hPipe)
+			end
+		else
+			local command_n = command.."\n"
+
+			if os_name == "windows" then
+				if state.file and state.file_bytes + #command_n >= 4096 then
+					state.file:close()
+					state.file = nil
+					state.file_bytes = 0
+				end
+				if not state.file then
+					state.file = io.open("\\\\.\\pipe\\"..options.socket, "r+b")
+				end
+			elseif not state.file then
+				state.file = io.open(options.socket, "r+")
+			end
+			if state.file then
+				state.file_bytes = state.file:seek("end")
+				state.file:write(command_n)
+				state.file:flush()
+			end
 		end
-
-		return
 	end
 
-	local command_n = command.."\n"
-
-	if os_name == "windows" then
-		if state.file and state.file_bytes + #command_n >= 4096 then
+	if is_quit then
+		if state.file then
 			state.file:close()
 			state.file = nil
 			state.file_bytes = 0
 		end
-		if not state.file then
-			state.file = io.open("\\\\.\\pipe\\"..options.socket, "r+b")
+		if mpv_async_id then
+			mp.abort_async_command(mpv_async_id)
+			mpv_async_id = nil
 		end
-	elseif not state.file then
-		state.file = io.open(options.socket, "r+")
-	end
-	if state.file then
-		state.file_bytes = state.file:seek("end")
-		state.file:write(command_n)
-		state.file:flush()
+		state.spawned = false
+		state.spawn_waiting = false
 	end
 end
 

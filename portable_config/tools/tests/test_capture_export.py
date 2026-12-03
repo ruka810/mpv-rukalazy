@@ -40,9 +40,9 @@ class CaptureExportTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def export(self, name, vf, shaders, finish=2, output=True, **extra):
+    def export(self, name, vf, shaders, finish=2, output=True, source=None, **extra):
         destination = self.work / name
-        job = dict(source=str(self.source), output=str(destination) if output else None, start=1, finish=finish,
+        job = dict(source=str(source or self.source), output=str(destination) if output else None, start=1, finish=finish,
                    vf=vf, shaders=shaders, config_dir=CONFIG.as_posix(), script=str(CONFIG / "scripts/capture_tools.lua"), **extra)
         job_path = self.work / "job.json"
         job_path.write_text(json.dumps(job), encoding="utf-8")
@@ -102,6 +102,42 @@ class CaptureExportTest(unittest.TestCase):
         self.assertIn("inside", exported)
         self.assertNotIn("before", exported)
         self.assertIn("00:00:00,200", exported)
+
+    def test_vs_bypass_high_fps_falls_back_to_shader_export(self):
+        high_fps = self.work / "source_60fps.mp4"
+        run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x90:r=60:d=3",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:v", "libx264", "-c:a", "aac", high_fps])
+        dest, video = self.export(
+            "vs-bypass-60fps.mkv",
+            [{"name": "vapoursynth", "params": {"file": str(CONFIG / "vs/MEMC_MVT_LQ.vpy")}}],
+            [str(self.shader)],
+            source=high_fps,
+        )
+        self.assertEqual((video["width"], video["height"]), (320, 180))
+        self.assertEqual(video["r_frame_rate"], "60/1")
+        self.assertGreaterEqual(int(video["nb_read_frames"]), 55)
+        actual = run(["ffmpeg", "-v", "error", "-i", dest, "-frames:v", "1", "-vf", "scale=160:90", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        baseline = run(["ffmpeg", "-v", "error", "-ss", "1", "-i", high_fps, "-frames:v", "1", "-vf", "negate", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        self.assertLess(sum(abs(a - b) for a, b in zip(actual, baseline)) / len(actual), 14)
+
+    def test_vs_bypass_resolution_limit_falls_back_without_shader(self):
+        abort_vpy = self.work / "abort_res.vpy"
+        abort_vpy.write_text('raise Exception("源分辨率不属于动态引擎支持的范围，已临时中止。")\n', encoding="utf-8")
+        _, video = self.export(
+            "vs-bypass-res.mp4",
+            [{"name": "vapoursynth", "params": {"file": str(abort_vpy)}}],
+            [],
+        )
+        self.assertEqual((video["width"], video["height"]), (160, 90))
+        self.assertEqual(int(video["nb_read_frames"]), 12)
+
+    def test_resolve_source_fps_ignores_bogus_vfr_timebase(self):
+        sys.path.insert(0, str(CONFIG / "tools"))
+        import capture_vs
+        num, den = capture_vs.resolve_source_fps({"avg_frame_rate": "0/0", "r_frame_rate": "1000/1"}, 23.976)
+        self.assertAlmostEqual(num / den, 23.976, places=3)
+        num2, den2 = capture_vs.resolve_source_fps({"avg_frame_rate": "60/1", "r_frame_rate": "60/1"}, 60.0)
+        self.assertEqual((num2, den2), (60, 1))
 
     def test_consumer_failure_reports_both_processes(self):
         job_path = self.work / "failure.json"

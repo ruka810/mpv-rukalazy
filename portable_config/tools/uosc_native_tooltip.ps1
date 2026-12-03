@@ -9,9 +9,11 @@ $ErrorActionPreference = 'Stop'
 
 if ($Mode -eq 'launch') {
     $arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -STA -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Mode server -PipeName `"$PipeName`" -OwnerPid $OwnerPid"
-    Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WindowStyle Hidden
+    Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -WorkingDirectory $PSScriptRoot -WindowStyle Hidden
     exit
 }
+
+try { [System.IO.Directory]::SetCurrentDirectory($PSScriptRoot) } catch {}
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing

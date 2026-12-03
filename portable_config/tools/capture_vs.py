@@ -1,5 +1,6 @@
 """Run offline VapourSynth exports with a binary stdout -> stdin pipe."""
 
+from fractions import Fraction
 import json
 import math
 import pathlib
@@ -7,6 +8,13 @@ import re
 import subprocess
 import sys
 import tempfile
+
+EXIT_VS_BYPASSED = 42
+MAX_REASONABLE_FPS = 240.0
+
+
+class VsBypassedError(RuntimeError):
+    """Raised when a VapourSynth script intentionally aborts for unsupported input."""
 
 
 def checked(args, **kwargs):
@@ -16,17 +24,53 @@ def checked(args, **kwargs):
     return result.stdout
 
 
+def _parse_rate(rate):
+    if not rate or "/" not in rate:
+        return None
+    try:
+        num, den = map(int, rate.split("/", 1))
+    except ValueError:
+        return None
+    if num <= 0 or den <= 0:
+        return None
+    return num, den
+
+
+def resolve_source_fps(source_info, fallback_fps=None):
+    candidates = []
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        parsed = _parse_rate(source_info.get(key))
+        if parsed:
+            num, den = parsed
+            if num / den <= MAX_REASONABLE_FPS:
+                return num, den
+            candidates.append(parsed)
+    if isinstance(fallback_fps, (int, float)) and math.isfinite(fallback_fps) and 0 < fallback_fps <= MAX_REASONABLE_FPS:
+        frac = Fraction(fallback_fps).limit_denominator(100000)
+        if frac.numerator > 0 and frac.denominator > 0:
+            return frac.numerator, frac.denominator
+    if candidates:
+        return candidates[0]
+    raise RuntimeError(f"Invalid source frame rate: {source_info}")
+
+
+def extract_vs_bypass_reason(text):
+    if not text or "已临时中止" not in text:
+        return None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if "已临时中止" in stripped:
+            stripped = re.sub(r"^(?:Python\s+exception|Exception)\s*:\s*", "", stripped)
+            return stripped
+    return "VapourSynth 滤镜已临时中止。"
+
+
 def export(job):
     source_info = json.loads(checked([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
         "stream=avg_frame_rate,r_frame_rate", "-of", "json", job["source"],
     ]))["streams"][0]
-    rate = source_info.get("avg_frame_rate", "0/0")
-    if rate in ("0/0", "0/1"):
-        rate = source_info["r_frame_rate"]
-    num, den = map(int, rate.split("/"))
-    if num <= 0 or den <= 0:
-        raise RuntimeError(f"Invalid source frame rate: {rate}")
+    num, den = resolve_source_fps(source_info, job.get("container_fps"))
 
     original = pathlib.Path(job["script"]).resolve()
     # Define mpv's injected globals instead of rewriting a particular assignment.
@@ -41,7 +85,13 @@ def export(job):
         offline = pathlib.Path(temp) / "offline.vpy"
         offline.write_text(header + original.read_text(encoding="utf-8-sig"), encoding="utf-8")
         # Keep relative model/import paths relative to the original script.
-        info = checked([job["vspipe"], "--info", str(offline)], cwd=original.parent)
+        try:
+            info = checked([job["vspipe"], "--info", str(offline)], cwd=original.parent)
+        except RuntimeError as error:
+            reason = extract_vs_bypass_reason(str(error))
+            if reason:
+                raise VsBypassedError(reason) from error
+            raise
         fps = re.search(r"FPS:\s*(\d+)\s*/\s*(\d+)", info)
         frames = re.search(r"Frames:\s*(\d+)", info)
         if not fps or not frames:
@@ -85,6 +135,9 @@ if __name__ == "__main__":
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     try:
         export(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")))
+    except VsBypassedError as error:
+        print(error, file=sys.stderr)
+        sys.exit(EXIT_VS_BYPASSED)
     except Exception as error:
         print(error, file=sys.stderr)
         sys.exit(1)

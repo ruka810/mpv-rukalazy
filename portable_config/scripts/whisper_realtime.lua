@@ -1003,7 +1003,8 @@ local function start_bridge()
     for _, value in ipairs(bridge_args) do quoted_args[#quoted_args + 1] = powershell_quote(value) end
     local command = '$p = Start-Process -FilePath ' .. powershell_quote(PYTHON)
         .. ' -ArgumentList @(' .. table.concat(quoted_args, ',')
-        .. ') -WindowStyle Hidden -PassThru; [Console]::Out.Write($p.Id)'
+        .. ') -WorkingDirectory ' .. powershell_quote(mp.command_native({'expand-path', '~~/tools'}))
+        .. ' -WindowStyle Hidden -PassThru; [Console]::Out.Write($p.Id)'
     state.bridge_job = mp.command_native_async({
         name = 'subprocess',
         args = {'powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', command},
@@ -1044,7 +1045,8 @@ local function start_server()
     for _, value in ipairs(server_args) do quoted_args[#quoted_args + 1] = powershell_quote(value) end
     local command = '$p = Start-Process -FilePath ' .. powershell_quote(WHISPER_SERVER)
         .. ' -ArgumentList @(' .. table.concat(quoted_args, ',')
-        .. ') -WindowStyle Hidden -PassThru; [Console]::Out.Write($p.Id)'
+        .. ') -WorkingDirectory ' .. powershell_quote(mp.command_native({'expand-path', '~~/tools'}))
+        .. ' -WindowStyle Hidden -PassThru; [Console]::Out.Write($p.Id)'
     state.server_job = mp.command_native_async({
         name = 'subprocess',
         args = {'powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', command},

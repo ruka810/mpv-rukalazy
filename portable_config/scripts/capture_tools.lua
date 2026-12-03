@@ -21,7 +21,10 @@ end
 local vspipe = locate_vspipe()
 local vs_worker = mp.command_native({'expand-path', '~~/tools/capture_vs.py'})
 local python = mp.command_native({'expand-path', '~~/../python.exe'})
+local EXIT_VS_BYPASSED = 42
 local rendered_busy = false
+local vs_bypass_reason = nil
+local export_clip
 
 local clip_start = nil
 local clip_source = nil
@@ -462,6 +465,18 @@ end
 local function export_clip_vs(source, start_time, duration, output, container, embedded, external, incompatible, resume, vf_chain, clear_state)
     local job_path = mp.command_native({'expand-path', '~~/tools'})
         .. '/capture_vs_' .. os.time() .. '_' .. math.random(10000, 99999) .. '.tmp'
+    local function fallback_to_ffmpeg(reason)
+        os.remove(job_path)
+        local clean = trim(reason)
+        local detail = clean ~= '' and ('（' .. clean .. '）') or ''
+        local start_msg = filter_chain(vf_chain)
+            and ('当前视频超出 VS 滤镜范围' .. detail .. '，已跳过补帧并继续导出其余滤镜/着色器…')
+            or ('当前视频超出 VS 滤镜范围' .. detail .. '，已跳过补帧并按原画面导出…')
+        export_clip(source, start_time, duration, output, container, embedded, external, incompatible, resume, vf_chain, clear_state, {
+            start_msg = start_msg,
+            done_tag = '已跳过不支持的 VS 滤镜',
+        })
+    end
     local function complete(success, result, audio_reencoded)
         os.remove(job_path)
         resume()
@@ -474,6 +489,10 @@ local function export_clip_vs(source, start_time, duration, output, container, e
             show('视频导出失败，详情见 portable_config/tools/capture_tools_error.log', 4)
         end
     end
+    if vs_bypass_reason then
+        fallback_to_ffmpeg(vs_bypass_reason)
+        return
+    end
     if not vspipe then
         complete(false, {stderr = 'VSPipe.exe not found'})
         return
@@ -483,6 +502,7 @@ local function export_clip_vs(source, start_time, duration, output, container, e
             source = mp.command_native({'normalize-path', source}),
             script = vf_chain.vs_script, vspipe = vspipe,
             start = start_time, duration = duration,
+            container_fps = mp.get_property_number('container-fps'),
             ffmpeg_args = build_vs_export_args(source, start_time, duration, output, container,
                 embedded, external, incompatible, copy_audio, vf_chain, 'pipe:0'),
         }
@@ -496,6 +516,8 @@ local function export_clip_vs(source, start_time, duration, output, container, e
         }, function(success, result)
             if success and result and result.status == 0 then
                 complete(true, result, not copy_audio)
+            elseif success and result and result.status == EXIT_VS_BYPASSED then
+                fallback_to_ffmpeg(result.stderr)
             elseif copy_audio and (container == 'mp4' or container == 'mov')
                 and result and (result.stderr or ''):match('not currently supported in container') then
                 run(false)
@@ -562,12 +584,15 @@ local function build_export_args(source, start_time, duration, output, container
     return args
 end
 
-local function export_clip(source, start_time, duration, output, container, embedded, external, incompatible, resume, vf_chain, clear_state)
+export_clip = function(source, start_time, duration, output, container, embedded, external, incompatible, resume, vf_chain, clear_state, notice)
     local function complete(success, result, audio_reencoded)
         resume()
         if success and result and result.status == 0 then
             if clear_state then clear_state() end
-            local suffix = audio_reencoded and '（音频已转换为 AAC）' or ''
+            local notes = {}
+            if notice and notice.done_tag then notes[#notes + 1] = notice.done_tag end
+            if audio_reencoded then notes[#notes + 1] = '音频已转换为 AAC' end
+            local suffix = #notes > 0 and ('（' .. table.concat(notes, '，') .. '）') or ''
             show('视频片段已导出' .. suffix .. '：' .. output, 4)
         else
             log_error('ffmpeg export failed', result and (result.stderr or result.error_string) or 'unknown error')
@@ -591,7 +616,7 @@ local function export_clip(source, start_time, duration, output, container, embe
         end)
     end
 
-    show('正在导出视频片段…', 3)
+    show((notice and notice.start_msg) or '正在导出视频片段…', notice and 4 or 3)
     run(true)
 end
 
@@ -727,6 +752,26 @@ local function finish_clip_rendered()
         shader_clip_start, shader_clip_source = nil, nil
     end)
 end
+
+mp.enable_messages('error')
+
+mp.register_event('log-message', function(event)
+    if event and event.prefix == 'vapoursynth' and type(event.text) == 'string' then
+        local reason = event.text:match('([^\r\n]*已临时中止[^\r\n]*)')
+        if reason then
+            reason = reason:gsub('^%s*Python%s+exception:%s*', ''):gsub('^%s*Exception:%s*', ''):gsub('%s+$', '')
+            vs_bypass_reason = reason
+        end
+    end
+end)
+
+mp.observe_property('options/vf', 'native', function()
+    vs_bypass_reason = nil
+end)
+
+mp.register_event('start-file', function()
+    vs_bypass_reason = nil
+end)
 
 mp.register_event('file-loaded', function()
     if clip_source and clip_source ~= mp.get_property('path') then

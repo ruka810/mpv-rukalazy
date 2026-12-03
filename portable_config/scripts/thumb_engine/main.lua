@@ -473,6 +473,9 @@ local function file_load(skip_batch_cancel)
 	if not skip_batch_cancel then
 		batch.batch_cancel()
 	end
+	if state.spawned then
+		process.run("quit")
+	end
 	state.spawned = false
 	state.real_w, state.real_h = nil, nil
 	state.last_real_w, state.last_real_h = nil, nil

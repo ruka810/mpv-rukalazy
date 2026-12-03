@@ -286,6 +286,11 @@ def _release_lock() -> None:
 
 
 def main() -> None:
+    # 立即脱离 mpv 继承的媒体目录，避免常驻桥进程长期占用用户视频/音频所在文件夹。
+    try:
+        os.chdir(PROJECT_ROOT)
+    except OSError:
+        pass
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",

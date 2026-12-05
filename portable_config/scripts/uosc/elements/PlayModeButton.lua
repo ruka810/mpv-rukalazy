@@ -18,6 +18,7 @@ function PlayModeButton:init(id, props)
 	}
 	self.current_state_index = 1
 	Button.init(self, id, {
+		render_order = props.render_order,
 		icon = self.states[1].icon,
 		active = false,
 		tooltip = props.tooltip,
@@ -29,46 +30,49 @@ function PlayModeButton:init(id, props)
 	end
 
 	local function refresh() self:refresh_from_props() end
+	self.on_prop_shuffle = refresh
 	self:observe_mp_property('loop-file', 'string', refresh)
 	self:observe_mp_property('loop-playlist', 'string', refresh)
-	self:observe_mp_property('shuffle', 'string', refresh)
 	self:refresh_from_props()
 end
 
 ---根据目标状态应用对应属性组合
----@param state {icon: string, name: string}
-function PlayModeButton:apply_state(state)
-	if self.states[2] == state then -- 单曲
+---@param target {icon: string, name: string}
+function PlayModeButton:apply_state(target)
+	if self.states[2] == target then -- 单曲
 		mp.set_property('loop-file', 'inf')
 		mp.set_property('loop-playlist', 'no')
-		mp.set_property('shuffle', 'no')
-	elseif self.states[3] == state then -- 乱序
+		set_state('shuffle', false)
+	elseif self.states[3] == target then -- 乱序（使用 uosc 运行时 state.shuffle）
 		mp.set_property('loop-file', 'no')
 		mp.set_property('loop-playlist', 'no')
-		mp.set_property('shuffle', 'yes')
-	elseif self.states[4] == state then -- 列表
+		set_state('shuffle', true)
+	elseif self.states[4] == target then -- 列表
 		mp.set_property('loop-file', 'no')
 		mp.set_property('loop-playlist', 'inf')
-		mp.set_property('shuffle', 'no')
+		set_state('shuffle', false)
 	else -- 无
 		mp.set_property('loop-file', 'no')
 		mp.set_property('loop-playlist', 'no')
-		mp.set_property('shuffle', 'no')
+		set_state('shuffle', false)
 	end
+end
+
+local function is_loop_enabled(value)
+	return value == 'inf' or value == 'yes' or (tonumber(value) or 0) > 0
 end
 
 ---根据当前属性反推出所处模式并刷新按钮显示
 function PlayModeButton:refresh_from_props()
 	local loop_file = tostring(mp.get_property('loop-file') or 'no')
 	local loop_playlist = tostring(mp.get_property('loop-playlist') or 'no')
-	local shuffle = tostring(mp.get_property('shuffle') or 'no')
 
 	local index = 1
-	if shuffle == 'yes' then
+	if state.shuffle then
 		index = 3
-	elseif loop_file == 'inf' then
+	elseif is_loop_enabled(loop_file) then
 		index = 2
-	elseif loop_playlist == 'inf' then
+	elseif is_loop_enabled(loop_playlist) then
 		index = 4
 	end
 

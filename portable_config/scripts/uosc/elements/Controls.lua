@@ -202,7 +202,7 @@ function Controls:init_options()
 		elseif kind == 'play_mode' then
 			local element = PlayModeButton:new('control_' .. i, {
 				render_order = self.render_order,
-				icons = {none = params[1] or 'repeat', loop_file = 'repeat_one', shuffle = 'shuffle', loop_playlist = 'repeat'},
+				icons = {none = params[1] or 'playlist_play', loop_file = 'repeat_one', shuffle = 'shuffle', loop_playlist = 'repeat'},
 				anchor_id = 'controls',
 			})
 			table_assign(control, {element = element, sizing = 'static', scale = 1, ratio = 1})

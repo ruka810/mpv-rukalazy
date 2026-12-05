@@ -83,8 +83,7 @@ function NativeTooltip:new()
 		mp.observe_property('window-minimized', 'bool', function(_, minimized)
 			if minimized then instance:hide() end
 		end)
-		-- Start the one persistent helper before the user first hovers a menu item.
-		mp.add_timeout(0.1, function() instance:ensure_started() end)
+		-- Lazy-start on first tooltip hover instead of spawning PowerShell for every mpv window.
 	end
 
 	return instance

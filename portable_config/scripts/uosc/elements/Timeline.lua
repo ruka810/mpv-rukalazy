@@ -26,6 +26,10 @@ function Timeline:init()
 		request_render()
 	end)
 	self.thumb_idle_timer:kill()
+	self:register_disposer(function()
+		self.thumb_idle_timer:kill()
+		if self._flash_progress_timer then self._flash_progress_timer:kill() end
+	end)
 
 	self:decide_progress_size()
 	self:update_dimensions()
@@ -177,7 +181,10 @@ function Timeline:handle_cursor_up()
 	end
 end
 function Timeline:on_global_mouse_leave()
-	self.pressed = false
+	if self.pressed then
+		mp.set_property_native('pause', self.pressed.pause)
+		self.pressed = false
+	end
 	self:reset_thumbnail()
 end
 
@@ -220,12 +227,17 @@ function Timeline:render()
 			cursor:once('primary_up', function() self:handle_cursor_up() end)
 		end)
 		if config.timeline_step ~= 0 then
-			cursor:zone('wheel_down', self, function()
-				mp.commandv('seek', -config.timeline_step, config.timeline_step_flag)
-			end)
-			cursor:zone('wheel_up', self, function()
-				mp.commandv('seek', config.timeline_step, config.timeline_step_flag)
-			end)
+			local function step_seek(delta)
+				local source_kind = mp.get_property('user-data/web_source/kind', '')
+				if (source_kind == 'bilibili-live' or source_kind == 'youtube-live') and state.time and state.duration then
+					local target = clamp(0, state.time + delta, state.duration)
+					mp.commandv('script-message-to', 'live_refresh', 'timeline-seek', tostring(target))
+				else
+					mp.commandv('seek', delta, config.timeline_step_flag)
+				end
+			end
+			cursor:zone('wheel_down', self, function() step_seek(-config.timeline_step) end)
+			cursor:zone('wheel_up', self, function() step_seek(config.timeline_step) end)
 		end
 	end
 

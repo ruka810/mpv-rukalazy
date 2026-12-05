@@ -1,5 +1,6 @@
 local Element = require('elements/Element')
 local native_tooltip = require('lib/native_tooltip')
+local sync_ime_position = require('lib/ime').sync_position
 
 ---@alias MenuAction {name: string; icon?: string; label?: string; tooltip?: string; active?: boolean; filter_hidden?: boolean;}
 ---@alias MenuTab {id: string; title: string; tooltip?: string;}
@@ -1637,6 +1638,7 @@ function Menu:render()
 	local ass = assdraw.ass_new()
 	local icon_size = self.font_size
 	local native_tooltip_visible = false
+	local stack_bounds = {ax = math.huge, ay = math.huge, bx = -math.huge, by = -math.huge}
 
 	---@param menu MenuStack
 	---@param x number
@@ -1664,6 +1666,10 @@ function Menu:render()
 			bx = content_rect.bx + self.padding,
 			by = content_rect.by + self.padding,
 		}
+		if bg_rect.ax < stack_bounds.ax then stack_bounds.ax = bg_rect.ax end
+		if bg_rect.ay < stack_bounds.ay then stack_bounds.ay = bg_rect.ay end
+		if bg_rect.bx > stack_bounds.bx then stack_bounds.bx = bg_rect.bx end
+		if bg_rect.by > stack_bounds.by then stack_bounds.by = bg_rect.by end
 		local blur_action_index = self.mouse_nav and menu.action_index ~= nil
 
 		-- Background
@@ -1931,13 +1937,16 @@ function Menu:render()
 							if action.tooltip and action.tooltip ~= '' then
 								native_tooltip:show({
 									text = action.tooltip,
-									left = rect.ax - self.gap,
-									right = rect.bx + self.gap,
-									top = rect.ay - self.gap,
-									height = self.item_height + self.gap * 2,
+									left = bg_rect.ax,
+									right = bg_rect.bx,
+									stack_left = stack_bounds.ax,
+									stack_top = stack_bounds.ay,
+									stack_bottom = stack_bounds.by,
+									top = item_ay,
+									height = self.item_height,
 									osd_width = display.width,
 									osd_height = display.height,
-									font_size = self.font_size * 1.1,
+									font_size = self.font_size * 0.85,
 								})
 								native_tooltip_visible = true
 							end
@@ -2036,14 +2045,15 @@ function Menu:render()
 				})
 			end
 
-			-- Playlist titles need more room than the row can reserve beside its
-			-- actions. Draw this after the buttons so a title hover can cover them;
-			-- moving onto a button immediately restores the button layer.
+			-- Only show the full-title popup when the row title is actually truncated,
+			-- avoiding jarring overlays on short titles that already fit completely.
 			if is_current and self.mouse_nav and is_selected and item.full_title and not action_is_hovered then
 				local title_hitbox = {ax = content_ax, ay = item_ay, bx = title_clip_bx, by = item_by}
-				if get_point_to_rectangle_proximity(cursor, title_hitbox) <= 0 then
+				local visible_title_width = math.max(0, title_clip_bx - content_ax)
+				local is_truncated = (item.title_width or 0) > visible_title_width + 2 or item.full_title ~= item.title
+				if is_truncated and get_point_to_rectangle_proximity(cursor, title_hitbox) <= 0 then
 					local popup_padding = math.max(self.padding, self.gap * 2)
-					local popup_opts = {size = round(self.font_size * 1.1), bold = item.bold}
+					local popup_opts = {size = round(self.font_size * 0.95), bold = item.bold}
 					local title_width = text_width(item.full_title, popup_opts)
 					local popup_max_width = math.max(1, display.width - popup_padding * 2)
 					local popup_width = math.min(popup_max_width,
@@ -2060,7 +2070,10 @@ function Menu:render()
 					item.ass_safe_full_title = item.ass_safe_full_title or ass_escape(item.full_title)
 					ass:rect(popup_ax, popup_ay, popup_ax + popup_width, popup_ay + popup_height, {
 						color = bg,
-						opacity = menu_opacity * config.opacity.menu,
+						opacity = menu_opacity * 0.96,
+						border = 1,
+						border_color = fg,
+						border_opacity = menu_opacity * 0.25,
 						radius = state.radius,
 					})
 					ass:txt(popup_ax + popup_padding, popup_ay + popup_padding, 7, item.ass_safe_full_title, {
@@ -2080,22 +2093,26 @@ function Menu:render()
 			if is_current and self.mouse_nav and is_selected and item.tooltip then
 				if native_tooltip:show({
 					text = item.tooltip,
-					left = bg_rect.ax - self.gap,
-					right = bg_rect.bx + self.gap,
-					top = item_ay - self.gap,
-					height = self.item_height + self.gap * 2,
+					left = bg_rect.ax,
+					right = bg_rect.bx,
+					stack_left = stack_bounds.ax,
+					stack_top = stack_bounds.ay,
+					stack_bottom = stack_bounds.by,
+					top = item_ay,
+					height = self.item_height,
 					osd_width = display.width,
 					osd_height = display.height,
-					font_size = self.font_size * 1.1,
+					font_size = self.font_size * 0.85,
 				}) then
 					native_tooltip_visible = true
 				else
-					local tooltip_opts = {size = self.font_size * 1.1, italic = true}
-					local tooltip_height = self.item_height + self.gap * 2
-					local tooltip_min_width = self.font_size * 8
+					local tooltip_opts = {size = self.font_size * 0.85}
+					local tooltip_height = self.item_height
+					local tooltip_min_width = self.font_size * 6
 					local tooltip_width = text_width(item.tooltip, tooltip_opts) + self.item_padding * 2
 					local right_space = display.width - bg_rect.bx - self.gap
-					local left_space = bg_rect.ax - self.gap
+					local left_edge = math.min(bg_rect.ax, stack_bounds.ax)
+					local left_space = left_edge - self.gap
 					local available = right_space
 					local use_right = true
 					if available < tooltip_min_width and left_space >= tooltip_min_width then
@@ -2104,18 +2121,20 @@ function Menu:render()
 					end
 					if available >= tooltip_min_width then
 						tooltip_width = math.min(tooltip_width, available)
-						local tooltip_ax = use_right and bg_rect.bx + self.gap or bg_rect.ax - self.gap - tooltip_width
-						local tooltip_ay = clamp(0, item_ay - self.gap, math.max(0, display.height - tooltip_height))
+						local tooltip_ax = use_right and bg_rect.bx + self.gap or left_edge - self.gap - tooltip_width
+						local tooltip_ay = clamp(0, item_ay, math.max(0, display.height - tooltip_height))
 						ass:rect(tooltip_ax, tooltip_ay, tooltip_ax + tooltip_width, tooltip_ay + tooltip_height, {
 							color = bg,
-							opacity = menu_opacity * config.opacity.menu,
+							opacity = menu_opacity * 0.95,
+							border = 1,
+							border_color = fg,
+							border_opacity = menu_opacity * 0.25,
 							radius = state.radius,
 						})
 						ass:txt(tooltip_ax + self.item_padding, tooltip_ay + tooltip_height / 2, 4,
 							ass_escape(item.tooltip), {
 								size = tooltip_opts.size,
 								color = fg,
-								italic = true,
 								wrap = 2,
 								clip = '\\clip(' .. tooltip_ax + self.item_padding .. ',' .. tooltip_ay .. ','
 									.. tooltip_ax + tooltip_width - self.item_padding .. ',' .. tooltip_ay + tooltip_height .. ')',
@@ -2196,7 +2215,7 @@ function Menu:render()
 					end
 				end
 
-				ass:icon(rect.ax + icon_size / 2, rect.cy, icon_size, 'search', {
+				ass:icon(rect.ax + icon_size / 2, rect.cy, icon_size, menu.search_icon or 'search', {
 					color = fg,
 					opacity = icon_opacity,
 					clip = '\\clip(' ..
@@ -2254,6 +2273,9 @@ function Menu:render()
 					opacity = menu_opacity * (input_is_blurred and 0.5 or 1),
 					clip = '\\clip(' .. cursor_ax .. ',' .. rect.ay .. ',' .. cursor_bx .. ',' .. rect.by .. ')',
 				})
+				if is_current and not input_is_blurred then
+					sync_ime_position(cursor_ax, rect.cy - cursor_height_half, rect.by)
+				end
 			else
 				ass:txt(rect.cx, rect.cy, 5, menu.ass_safe_title, {
 					size = self.font_size,

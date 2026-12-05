@@ -1270,7 +1270,6 @@ local constructors = {
 	timeline = require('elements/Timeline'),
 	controls = options.controls and options.controls ~= 'never' and require('elements/Controls'),
 	volume = itable_index_of({'left', 'right'}, options.volume) and require('elements/Volume'),
-	live_danmaku = require('elements/LiveDanmaku'),
 }
 
 -- Required elements

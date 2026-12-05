@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet('launch', 'server')]
     [string]$Mode,
     [string]$PipeName,
@@ -38,38 +38,63 @@ public sealed class UoscTooltipForm : Form
     private const int HTTRANSPARENT = -1;
     private const int WS_EX_NOACTIVATE = 0x08000000;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
+    private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+    private const int DWMWCP_ROUNDSMALL = 3;
+    private const int DWMWA_BORDER_COLOR = 34;
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
     public Label TextLabel { get; private set; }
     private Font ownedTextFont;
     private float ownedTextFontSize;
+    private readonly Pen borderPen = new Pen(Color.FromArgb(72, 72, 82), 1f);
 
     public UoscTooltipForm()
     {
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
-        BackColor = Color.FromArgb(22, 22, 22);
-        Opacity = 0.96;
-        // Keep the tooltip above its mpv owner without making it a global
-        // topmost window. A global topmost helper can participate in Windows'
-        // foreground arbitration when menus are opened or hovered.
+        BackColor = Color.FromArgb(24, 24, 28);
+        Opacity = 0.95;
         TopMost = false;
+        DoubleBuffered = true;
+
         TextLabel = new Label();
         TextLabel.AutoSize = false;
-        TextLabel.ForeColor = Color.FromArgb(245, 245, 245);
+        TextLabel.ForeColor = Color.FromArgb(238, 238, 242);
         TextLabel.BackColor = BackColor;
-        TextLabel.TextAlign = ContentAlignment.TopLeft;
+        TextLabel.TextAlign = ContentAlignment.MiddleLeft;
         TextLabel.UseCompatibleTextRendering = false;
         Controls.Add(TextLabel);
     }
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        try
+        {
+            int pref = DWMWCP_ROUNDSMALL;
+            DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
+            int borderColor = 0x00524848; // COLORREF BGR for subtle #484852 border
+            DwmSetWindowAttribute(Handle, DWMWA_BORDER_COLOR, ref borderColor, sizeof(int));
+        }
+        catch { }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        e.Graphics.DrawRectangle(borderPen, 0, 0, Width - 1, Height - 1);
+    }
+
     public void SetTextFont(float pointSize)
     {
-        if (ownedTextFont != null && Math.Abs(ownedTextFontSize - pointSize) < 0.01f) return;
+        if (ownedTextFont != null && Math.Abs(ownedTextFontSize - pointSize) < 0.05f) return;
 
         Font nextFont;
-        try { nextFont = new Font("Microsoft YaHei UI", pointSize, FontStyle.Italic, GraphicsUnit.Point); }
-        catch { nextFont = new Font(FontFamily.GenericSansSerif, pointSize, FontStyle.Italic, GraphicsUnit.Point); }
+        try { nextFont = new Font("Microsoft YaHei UI", pointSize, FontStyle.Regular, GraphicsUnit.Point); }
+        catch { nextFont = new Font(FontFamily.GenericSansSerif, pointSize, FontStyle.Regular, GraphicsUnit.Point); }
 
         Font previousFont = ownedTextFont;
         ownedTextFont = nextFont;
@@ -80,10 +105,14 @@ public sealed class UoscTooltipForm : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && ownedTextFont != null)
+        if (disposing)
         {
-            ownedTextFont.Dispose();
-            ownedTextFont = null;
+            if (ownedTextFont != null)
+            {
+                ownedTextFont.Dispose();
+                ownedTextFont = null;
+            }
+            borderPen.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -267,9 +296,23 @@ public static class UoscNativeTooltip
         int osdHeight = Math.Max(1, NumberValue(data, "osd_height"));
         float scaleX = (client.Right - client.Left) / (float)osdWidth;
         float scaleY = (client.Bottom - client.Top) / (float)osdHeight;
+        float scale = Math.Max(scaleX, scaleY);
+
         int right = origin.X + (int)Math.Round(NumberValue(data, "right") * scaleX);
         int left = origin.X + (int)Math.Round(NumberValue(data, "left") * scaleX);
         int top = origin.Y + (int)Math.Round(NumberValue(data, "top") * scaleY);
+        int itemHeight = Math.Max(20, (int)Math.Round(NumberValue(data, "height") * scaleY));
+
+        int stackLeft = data.ContainsKey("stack_left")
+            ? origin.X + (int)Math.Round(NumberValue(data, "stack_left") * scaleX)
+            : left;
+        int stackTop = data.ContainsKey("stack_top")
+            ? origin.Y + (int)Math.Round(NumberValue(data, "stack_top") * scaleY)
+            : top;
+        int stackBottom = data.ContainsKey("stack_bottom")
+            ? origin.Y + (int)Math.Round(NumberValue(data, "stack_bottom") * scaleY)
+            : top + itemHeight;
+
         string text = StringValue(data, "text");
         if (String.IsNullOrEmpty(text))
         {
@@ -277,31 +320,56 @@ public static class UoscNativeTooltip
             return;
         }
 
-        Rectangle screen = Screen.FromPoint(new Point(right, top)).Bounds;
-        float pointSize = Math.Max(9.0f, NumberValue(data, "font_size") * Math.Max(scaleX, scaleY) * 0.72f);
+        Rectangle screen = Screen.FromPoint(new Point(right, top)).WorkingArea;
+        float pointSize = Math.Max(9.0f, Math.Min(13.5f, NumberValue(data, "font_size") * scale * 0.62f));
         form.SetTextFont(pointSize);
 
-        int padding = Math.Max(10, (int)Math.Round(10 * Math.Max(scaleX, scaleY)));
-        int maxWidth = Math.Min(520, Math.Max(220, screen.Width / 3));
+        int padX = Math.Max(10, (int)Math.Round(12 * scale));
+        int padY = Math.Max(6, (int)Math.Round(7 * scale));
+        int gap = Math.Max(6, (int)Math.Round(6 * scale));
+        int maxWidth = Math.Min(420, Math.Max(220, screen.Width / 3));
+
         TextFormatFlags textFlags = TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.TextBoxControl;
         Size measured = TextRenderer.MeasureText(text, form.TextLabel.Font,
-            new Size(maxWidth - padding * 2, Int32.MaxValue), textFlags);
-        int width = Math.Min(maxWidth, Math.Max(180, measured.Width + padding * 2));
+            new Size(maxWidth - padX * 2, Int32.MaxValue), textFlags);
+        int width = Math.Min(maxWidth, Math.Max(80, measured.Width + padX * 2));
         Size wrapped = TextRenderer.MeasureText(text, form.TextLabel.Font,
-            new Size(width - padding * 2, Int32.MaxValue), textFlags);
-        int height = Math.Max((int)Math.Round(30 * Math.Max(scaleX, scaleY)), wrapped.Height + padding * 2);
+            new Size(width - padX * 2, Int32.MaxValue), textFlags);
+        int height = Math.Max((int)Math.Round(26 * scale), wrapped.Height + padY * 2);
 
-        int x = right;
-        if (x + width > screen.Right) x = left - width;
-        x = Math.Max(screen.Left, Math.Min(x, screen.Right - width));
-        int y = Math.Max(screen.Top, Math.Min(top, screen.Bottom - height));
+        // 优先放当前菜单右侧；右侧不够则放整个菜单栈最左侧（绝不遮挡父菜单）；再不够放菜单下方/上方。
+        int x;
+        int y = top + (itemHeight - height) / 2;
+        if (right + gap + width <= screen.Right - 4)
+        {
+            x = right + gap;
+        }
+        else if (stackLeft - gap - width >= screen.Left + 4)
+        {
+            x = stackLeft - gap - width;
+        }
+        else
+        {
+            x = Math.Max(screen.Left + 4, Math.Min(left, screen.Right - width - 4));
+            if (stackBottom + gap + height <= screen.Bottom - 4)
+            {
+                y = stackBottom + gap;
+            }
+            else if (stackTop - gap - height >= screen.Top + 4)
+            {
+                y = stackTop - gap - height;
+            }
+        }
+        x = Math.Max(screen.Left + 4, Math.Min(x, screen.Right - width - 4));
+        y = Math.Max(screen.Top + 4, Math.Min(y, screen.Bottom - height - 4));
 
         form.Size = new Size(width, height);
-        form.TextLabel.Location = new Point(padding, padding);
-        form.TextLabel.Size = new Size(width - padding * 2, height - padding * 2);
+        form.TextLabel.Location = new Point(padX, padY);
+        form.TextLabel.Size = new Size(width - padX * 2, height - padY * 2);
         form.TextLabel.Text = text;
         if (!form.Visible) form.Show(new UoscWindowOwner(ownerHwnd));
         SetWindowPos(form.Handle, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        form.Invalidate();
     }
 
     private static int NumberValue(Dictionary<string, object> data, string key)

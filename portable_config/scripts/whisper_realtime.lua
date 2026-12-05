@@ -488,20 +488,35 @@ local function refresh_track(reference_time)
     end
 
     -- 固定 token：内容总是落在同一个 URL 上，已有轨道可原位 sub-reload 更新。
-    -- 通过 stdin_data 传给 curl (--data-binary @-)，彻底避开 Windows 32KB 命令行长度上限。
+    -- 小载荷（<=24KB）直接内存传参；超长字幕自动走临时文件 @file，避开 Windows 32KB 命令行上限
+    -- 且不依赖 mpv Windows subprocess 的 stdin_data。
     local upload_payload = utils.format_json({content = srt, token = SUBTITLE_TOKEN})
+    local payload_file = nil
+    local data_arg = upload_payload
+    if #upload_payload > 24000 then
+        local tmp_dir = os.getenv('TEMP') or os.getenv('TMP') or mp.command_native({'expand-path', '~~/_cache'})
+        local candidate = utils.join_path(tmp_dir, string.format('mpv-whisper-sub-%s-%d.json',
+            tostring(mp.get_property_number('pid') or os.time()), refresh_token))
+        local f = io.open(candidate, 'wb')
+        if f then
+            f:write(upload_payload)
+            f:close()
+            payload_file = candidate
+            data_arg = '@' .. candidate
+        end
+    end
     local job_id
     job_id = mp.command_native_async({
         name = 'subprocess',
-        args = {CURL, '--silent', '--show-error', '--fail', '--connect-timeout', '2', '--max-time', '8',
+        args = {CURL, '--noproxy', '*', '--silent', '--show-error', '--fail', '--connect-timeout', '2', '--max-time', '8',
             '--request', 'POST', '--header', 'Content-Type: application/json',
-            '--data-binary', '@-', endpoint},
-        stdin_data = upload_payload,
+            '--data-binary', data_arg, endpoint},
         capture_stdout = true,
         capture_stderr = true,
         capture_size = CAPTURE_SIZE,
         playback_only = false,
     }, function(success, result, error_message)
+        if payload_file then os.remove(payload_file) end
         if state.subtitle_upload_job == job_id then state.subtitle_upload_job = nil end
         if not state.enabled or refresh_token ~= state.refresh_token then return end
         if not success or not result or result.status ~= 0 then

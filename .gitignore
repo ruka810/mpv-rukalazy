@@ -27,26 +27,26 @@
 *.srt
 *.ass
 
-# 便携 Python 与 VapourSynth 运行环境（归 Release 打包，不纳入 Git）
-Lib/
-Scripts/
-vs-plugins/
-vs-coreplugins/
-vs-scripts/
-vsgenstubs4/
-vsgenstubs.py
-vsrepo.py
-get-pip.py
-portable.vs
-python314._pth
-mpv_manual.pdf
-mpv-docs.rst
-MANIFEST.in
+# 便携 Python 与 VapourSynth 运行环境（归 Release 打包，不纳入 Git；前导 / 仅匹配根目录，避免误匹配 portable_config/scripts）
+/Lib/
+/Scripts/
+/vs-plugins/
+/vs-coreplugins/
+/vs-scripts/
+/vsgenstubs4/
+/vsgenstubs.py
+/vsrepo.py
+/get-pip.py
+/portable.vs
+/python314._pth
+/mpv_manual.pdf
+/mpv-docs.rst
+/MANIFEST.in
 
 # 备份、打包输出与临时截图（仅本机）
-_backup/
-_release/
-.screenshots/
+/_backup/
+/_release/
+/.screenshots/
 
 # 运行时缓存与个人播放状态（每个人不同，不纳入版本库）
 portable_config/_cache/

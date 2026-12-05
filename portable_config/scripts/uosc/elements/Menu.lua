@@ -1837,6 +1837,7 @@ function Menu:render()
 			-- Actions
 			local actions_rect
 			local action_is_hovered = false
+			local action_tooltip_shown = false
 			if actions and #actions > 0 and not item.items then
 				local place = item.actions_place or menu.item_actions_place
 				local margin = self.gap * 2
@@ -1935,7 +1936,7 @@ function Menu:render()
 								self:activate_selected_item(shortcut, true)
 							end))
 							if action.tooltip and action.tooltip ~= '' then
-								native_tooltip:show({
+								if native_tooltip:show({
 									text = action.tooltip,
 									left = bg_rect.ax,
 									right = bg_rect.bx,
@@ -1947,8 +1948,10 @@ function Menu:render()
 									osd_width = display.width,
 									osd_height = display.height,
 									font_size = self.font_size * 0.85,
-								})
-								native_tooltip_visible = true
+								}) then
+									native_tooltip_visible = true
+									action_tooltip_shown = true
+								end
 							end
 							blur_action_index = false
 							if not is_hovered then
@@ -2090,7 +2093,7 @@ function Menu:render()
 
 			-- Windows uses a native popup so the hint can extend beyond the mpv
 			-- client area. Other platforms retain uosc's in-window ASS tooltip.
-			if is_current and self.mouse_nav and is_selected and item.tooltip then
+			if is_current and self.mouse_nav and is_selected and item.tooltip and not action_tooltip_shown then
 				if native_tooltip:show({
 					text = item.tooltip,
 					left = bg_rect.ax,

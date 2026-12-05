@@ -16,6 +16,10 @@ local source_generation = 0
 local selected_format_id = nil -- nil means "自动：最高可用"
 local selected_selector = nil
 local selected_actual_id = nil
+local selected_quality_name = nil
+local selected_codec_name = nil
+local selected_protocol_name = nil
+local selected_route_host = nil
 local expected_selector = nil
 -- nil means follow the codec that is currently being decoded. An explicit
 -- value is kept only for the current web media item.
@@ -77,6 +81,7 @@ local function clear_source()
     auto_dvr_probe_key = nil
     source_url, source_kind, source_entry_id, latest_formats = nil, nil, nil, nil
     selected_format_id, selected_selector, selected_actual_id = nil, nil, nil
+    selected_quality_name, selected_codec_name, selected_protocol_name, selected_route_host = nil, nil, nil, nil
     expected_selector, selected_live_codec, filter_codec, filter_quality = nil, nil, nil, nil
     pending_playlist_swap, reload_uses_direct_route = nil, false
     mp.set_property_native('user-data/web_quality/is-web', false)
@@ -125,10 +130,12 @@ local function remember_source()
     -- Preserve one explicit selection only through the reload that it caused.
     if source_url ~= pending_reload_url and (source_url ~= previous_url or not same_entry) then
         selected_format_id, selected_selector, selected_actual_id = nil, nil, nil
+        selected_quality_name, selected_codec_name, selected_protocol_name, selected_route_host = nil, nil, nil, nil
     elseif source_url == pending_reload_url then
         reload_start_seen = true
     elseif source_url == nil or (previous_kind and source_kind ~= previous_kind) then
         selected_format_id, selected_selector, selected_actual_id = nil, nil, nil
+        selected_quality_name, selected_codec_name, selected_protocol_name, selected_route_host = nil, nil, nil, nil
     end
 
     publish_source()
@@ -553,26 +560,76 @@ local function primary_format_id(info)
     return id:match('^([^+/%[%s]+)') or id
 end
 
+local function stream_url_path_key(url)
+    if type(url) ~= 'string' or url == '' then return nil end
+    local host_and_path = url:match('^https?://([^?#]+)')
+    return host_and_path and host_and_path:lower() or nil
+end
+
+local function live_quality_matches_height(quality, height)
+    if not height or height <= 0 then return false end
+    local lower = tostring(quality or ''):lower()
+    if height >= 2000 then return lower:find('4k', 1, true) ~= nil or lower:find('2160', 1, true) ~= nil end
+    if height >= 1300 then return lower:find('2k', 1, true) ~= nil or lower:find('1440', 1, true) ~= nil or lower:find('原画', 1, true) ~= nil end
+    if height >= 950 then return lower:find('原画', 1, true) ~= nil or lower:find('蓝光', 1, true) ~= nil or lower:find('1080', 1, true) ~= nil end
+    if height >= 650 then return lower:find('超清', 1, true) ~= nil or lower:find('720', 1, true) ~= nil end
+    if height >= 420 then return lower:find('高清', 1, true) ~= nil or lower:find('480', 1, true) ~= nil end
+    return lower:find('流畅', 1, true) ~= nil or lower:find('360', 1, true) ~= nil
+end
+
 local function current_bilibili_row(formats)
     local rows = bilibili_filter_rows(formats)
+    if #rows == 0 then return nil end
+
     local info = ytdl_info() or {}
-    local actual_id = primary_format_id(info) or selected_actual_id
+    local actual_id = selected_actual_id or primary_format_id(info)
     if actual_id then
         for _, row in ipairs(rows) do
             if tostring(row.format.format_id) == tostring(actual_id) then return row end
         end
     end
 
-    -- This fallback also covers media opened before ytdl_hook publishes its
-    -- JSON.  It finds the decoded video route from mpv's real video params.
+    -- 结合当前实际播放 URL（CDN/路径/协议）、解码器真实参数（编码/高度）以及用户上次手动选中的
+    -- 画质/编码/线路进行打分匹配，解决 B 站直播 format_id 每次带随机签名且 height 为 nil 的问题。
+    local playing_path = mp.get_property('path') or ''
+    local playing_key = stream_url_path_key(playing_path)
+    local playing_host = live_route_host({ url = playing_path })
+    local playing_transport = current_live_transport()
     local params = mp.get_property_native('video-params') or mp.get_property_native('video-out-params') or {}
-    local codec = normalize_live_codec(info.vcodec) or normalize_live_codec(params.codec or params['codec-name'])
-    local height = tonumber(info.height) or tonumber(params.h)
-    local best = nil
+    local playing_codec = normalize_live_codec(params.codec or params['codec-name']) or normalize_live_codec(info.vcodec)
+    local playing_height = tonumber(params.h) or tonumber(info.height)
+
+    local best, best_score = nil, -math.huge
     for _, row in ipairs(rows) do
+        local score = 0
+        local row_key = stream_url_path_key(row.format.url)
+        if playing_key and row_key and playing_key == row_key then score = score + 1000 end
+        if selected_quality_name and row.quality == selected_quality_name then score = score + 220 end
+        if selected_codec_name and row.codec == selected_codec_name then score = score + 140 end
+        if selected_protocol_name and row.protocol == selected_protocol_name then score = score + 90 end
+        if selected_route_host and row.host == selected_route_host then score = score + 70 end
+
+        if playing_codec then
+            score = score + (row.codec == playing_codec and 120 or -120)
+        end
+        if playing_transport then
+            score = score + (row.protocol == playing_transport and 60 or -30)
+        end
+        if playing_host ~= '未知 CDN' and row.host == playing_host then
+            score = score + 50
+        end
+
         local row_height = tonumber(row.format.height) or tonumber(tostring(row.quality):match('(%d+)%s*[pP]'))
-        if (not codec or row.codec == codec) and (not height or row_height == height) then
-            if not best or row.quality_rank > best.quality_rank then best = row end
+        if playing_height then
+            if row_height then
+                score = score + (row_height == playing_height and 100 or -60)
+            elseif live_quality_matches_height(row.quality, playing_height) then
+                score = score + 35
+            end
+        end
+
+        if not best or score > best_score or (score == best_score and row.quality_rank > best.quality_rank) then
+            best, best_score = row, score
         end
     end
     return best
@@ -587,7 +644,11 @@ local function sync_bilibili_menu_state(formats)
 end
 
 local function filter_actions(kind, choices, active_value)
-    local actions = {}
+    local actions = {{
+        name = 'filter-' .. kind .. ':__all__',
+        label = '全部',
+        active = active_value == nil,
+    }}
     for _, choice in ipairs(choices) do
         local value, label
         if type(choice) == 'table' then
@@ -609,22 +670,26 @@ end
 local function bilibili_filter_items(formats)
     local rows, codecs, qualities = bilibili_filter_rows(formats)
     if #rows == 0 then
-        return {{title = '当前 Bilibili 媒体没有返回可选画质', selectable = false, muted = true, align = 'center'}}
+        return {{title = '当前 Bilibili 媒体没有返回可选画质', selectable = false, muted = true, align = 'center'}}, nil
     end
 
     local current = current_bilibili_row(formats)
-    local highest = current or rows[1]
-    local auto_title = '自动最高可用'
-    if highest then
-        auto_title = auto_title .. '：' .. bilibili_codec_label(highest.codec) .. ' ' .. highest.quality
+    local current_id = current and tostring(current.format.format_id) or selected_actual_id
+    local auto_hint = nil
+    if current then
+        auto_hint = '当前：' .. table.concat({current.protocol, current.quality, bilibili_codec_label(current.codec)}, ' · ')
+    elseif rows[1] then
+        auto_hint = '最高：' .. bilibili_codec_label(rows[1].codec) .. ' ' .. rows[1].quality
     end
 
     local items = {{
-        title = auto_title,
+        title = '自动最高可用',
+        hint = auto_hint,
+        icon = selected_format_id == nil and 'auto_awesome' or nil,
         value = '__auto__',
-        active = selected_format_id == nil,
+        active = selected_format_id == nil and current_id == nil,
         separator = true,
-        tooltip = '让 yt-dlp 从当前媒体实际返回的线路中选择最高可用项',
+        tooltip = '让播放器从当前媒体实际返回的线路中自动选择最高可用项',
     }}
 
     if #codecs > 0 then
@@ -645,42 +710,56 @@ local function bilibili_filter_items(formats)
     end
 
     local matching_count = 0
+    local active_item_index = nil
     for _, row in ipairs(rows) do
         if (not filter_codec or row.codec == filter_codec)
             and (not filter_quality or row.quality == filter_quality) then
             matching_count = matching_count + 1
             local title = table.concat({row.protocol, row.quality, '线路 ' .. tostring(row.route_number)}, ' · ')
+            local is_current = (current_id ~= nil and tostring(row.format.format_id) == tostring(current_id))
+                or live_format_is_active(row.format)
+            local hint
+            if is_current then
+                hint = filter_codec and '当前播放' or ('当前 · ' .. bilibili_codec_label(row.codec))
+            elseif not filter_codec then
+                hint = bilibili_codec_label(row.codec)
+            end
             table.insert(items, {
                 title = title,
-                hint = (not filter_codec) and bilibili_codec_label(row.codec) or nil,
+                hint = hint,
+                icon = is_current and 'play_arrow' or nil,
                 value = row.selector,
-                active = live_format_is_active(row.format),
+                active = is_current,
                 tooltip = 'CDN：' .. row.host .. '\n格式：' .. tostring(row.format.format_id or ''),
             })
+            if is_current and not active_item_index then
+                active_item_index = #items
+            end
         end
     end
 
     if matching_count == 0 then
         table.insert(items, {
-            title = '没有符合当前编码与画质条件的线路',
+            title = '没有符合当前编码与画质条件的线路（可点上方「全部」放宽筛选）',
             selectable = false, muted = true, align = 'center',
         })
     end
-    return items
+    return items, active_item_index
 end
 
-local function menu_data(items)
+local function menu_data(items, selected_index)
     return {
         type = 'web-quality',
         title = title_for_kind(source_kind),
         search_style = 'disabled',
+        selected_index = selected_index,
         callback = { 'bilibili_live_quality', 'menu-event' },
         items = items,
     }
 end
 
-local function update_menu(items)
-    mp.commandv('script-message-to', 'uosc', 'update-menu', utils.format_json(menu_data(items)))
+local function update_menu(items, selected_index)
+    mp.commandv('script-message-to', 'uosc', 'update-menu', utils.format_json(menu_data(items, selected_index)))
 end
 
 local function loading_items()
@@ -726,25 +805,34 @@ local function formats_to_items(formats)
         return a.id < b.id
     end)
 
-    if #rows == 0 then return failed_items('当前网页媒体没有返回可选画质') end
+    if #rows == 0 then return failed_items('当前网页媒体没有返回可选画质'), nil end
+    local current_id = selected_actual_id or primary_format_id(ytdl_info())
     local items = {{
-        title = '自动：最高可用', value = '__auto__', active = selected_format_id == nil,
+        title = '自动：最高可用', value = '__auto__', active = selected_format_id == nil and current_id == nil,
+        icon = selected_format_id == nil and 'auto_awesome' or nil,
+        separator = true,
         tooltip = '让 yt-dlp 从当前媒体实际返回的线路中选择最高可用项',
     }}
     local ordinal = {}
+    local active_item_index = nil
     for _, row in ipairs(rows) do
         local title = row.name
         local duplicate = counts[row.name] > 1
         if duplicate then ordinal[row.name] = (ordinal[row.name] or 0) + 1 end
         local detail = detail_for(row.format, source_kind, duplicate and ordinal[row.name] or nil)
         if #detail > 0 then title = title .. ' · ' .. table.concat(detail, ' · ') end
+        local is_active = (current_id and tostring(current_id) == tostring(row.id))
+            or (not current_id and selected_selector == row.selector)
         table.insert(items, {
             title = title, value = row.selector,
-            active = selected_actual_id and selected_actual_id == row.id or (not selected_actual_id and selected_selector == row.selector),
+            hint = is_active and '当前播放' or nil,
+            icon = is_active and 'play_arrow' or nil,
+            active = is_active,
             tooltip = '当前媒体由 yt-dlp 实际返回的可选格式',
         })
+        if is_active and not active_item_index then active_item_index = #items end
     end
-    return items
+    return items, active_item_index
 end
 
 local function playlist_index_by_id(id)
@@ -841,13 +929,26 @@ local function reload_with_selector(selector, automatic_route, automatic_protoco
         return
     end
     local direct_route = nil
+    local chosen_format = nil
     if source_kind == 'bilibili-live' then
         direct_route = automatic_route or (selector == '__auto__' and live_auto_format() or live_format_for_selector(selector))
+        chosen_format = direct_route
+    elseif selector ~= '__auto__' then
+        chosen_format = live_format_for_selector(selector)
     end
 
     selected_selector = selector == '__auto__' and nil or selector
     selected_format_id = selected_selector
-    selected_actual_id = direct_route and tostring(direct_route.format_id) or nil
+    selected_actual_id = chosen_format and tostring(chosen_format.format_id) or nil
+    if chosen_format then
+        selected_quality_name = bilibili_name(chosen_format)
+        selected_codec_name = normalize_live_codec(chosen_format.vcodec)
+        selected_protocol_name = bilibili_route_protocol(chosen_format)
+        selected_route_host = live_route_host(chosen_format)
+        if selected_codec_name then selected_live_codec = selected_codec_name end
+    elseif selector == '__auto__' then
+        selected_quality_name, selected_codec_name, selected_protocol_name, selected_route_host = nil, nil, nil, nil
+    end
     expected_selector = direct_route and nil or selected_selector
     pending_reload_url, reload_start_seen = source_url, false
     reload_uses_direct_route = direct_route ~= nil
@@ -1038,7 +1139,8 @@ local function fetch_formats()
         if source_kind == 'bilibili-video' or source_kind == 'bilibili-live' then
             sync_bilibili_menu_state(latest_formats)
         end
-        update_menu(formats_to_items(latest_formats))
+        local items, active_idx = formats_to_items(latest_formats)
+        update_menu(items, active_idx)
     end)
     query_timeout = mp.add_timeout(25, function()
         if serial ~= query_serial or not query_abort then return end
@@ -1072,14 +1174,20 @@ local function menu_event(json)
     local action = type(event.action) == 'string' and event.action or nil
     local codec = action and action:match('^filter%-codec:(.+)$')
     if codec then
-        if filter_codec == codec then filter_codec = nil else filter_codec = codec end
-        if latest_formats then update_menu(formats_to_items(latest_formats)) end
+        if codec == '__all__' or filter_codec == codec then filter_codec = nil else filter_codec = codec end
+        if latest_formats then
+            local items, active_idx = formats_to_items(latest_formats)
+            update_menu(items, active_idx)
+        end
         return
     end
     local quality = action and action:match('^filter%-quality:(.+)$')
     if quality then
-        if filter_quality == quality then filter_quality = nil else filter_quality = quality end
-        if latest_formats then update_menu(formats_to_items(latest_formats)) end
+        if quality == '__all__' or filter_quality == quality then filter_quality = nil else filter_quality = quality end
+        if latest_formats then
+            local items, active_idx = formats_to_items(latest_formats)
+            update_menu(items, active_idx)
+        end
         return
     end
     if type(event.value) ~= 'string' or event.value:match('^__filter%-') then return end

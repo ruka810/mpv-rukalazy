@@ -127,19 +127,21 @@ local pre_quit = false
 
 -- Delay the single-click action until mpv has had a chance to recognize a double-click.
 local mouse_click_timer = nil
-local mouse_suppress_click = false
+local mouse_suppress_until = 0
 local mouse_click_delay = math.max(0.05, mp.get_property_number("input-doubleclick-time", 300) / 1000)
 
 local function is_live_playback()
 	if mp.get_property_bool("idle-active", false) then return false end
 	if mp.get_property_bool("user-data/bilibili_live_quality/is-live", false) then return true end
+	local source_kind = mp.get_property("user-data/web_source/kind", "")
+	if source_kind == "bilibili-live" or source_kind == "youtube-live" then return true end
 	local duration = mp.get_property_native("duration")
 	return type(duration) ~= "number" or duration <= 0
 end
 
 local function mouse_single_click()
-	if mouse_suppress_click then
-		mouse_suppress_click = false
+	if mp.get_time() < mouse_suppress_until then
+		mouse_suppress_until = 0
 		return
 	end
 	if mouse_click_timer then
@@ -163,8 +165,8 @@ local function mouse_double_click()
 		mouse_click_timer:kill()
 		mouse_click_timer = nil
 	end
-	-- The second mouse-up still emits MBTN_LEFT; consume it in mouse_single_click.
-	mouse_suppress_click = true
+	-- The second mouse-up still emits MBTN_LEFT; consume it within a bounded window.
+	mouse_suppress_until = mp.get_time() + math.max(0.5, mouse_click_delay * 2)
 	mp.commandv("cycle", "fullscreen")
 end
 
@@ -874,6 +876,7 @@ local function window_scale_pct(pct)
 	scale_recal(pct)
 	if scale_target == 0 then return end
 	mp.set_property_bool("fullscreen", false)
+	mp.set_property_bool("window-maximized", false)
 	mp.set_property_number("current-window-scale", scale_target)
 	mp.set_property_bool("auto-window-resize", false)
 	mp.set_property_bool("keepaspect-window", true)
@@ -1062,7 +1065,7 @@ local function frame_step_osd()
 		frame_step_fallback_timer = nil
 	end
 
-	local time_pos = mp.get_property_number("time-pos", 0)
+	local time_pos = math.max(0, mp.get_property_number("time-pos", 0))
 	local total_milliseconds = math.floor(time_pos * 1000 + 0.5)
 	local milliseconds = total_milliseconds % 1000
 	local total_seconds = math.floor(total_milliseconds / 1000)

@@ -5,15 +5,7 @@ local M = {}
 
 local state, options, os_name, winapi
 
--- [[ TEMP-DEBUG ]] 诊断日志
-local dbg = function(...)
-	local f = io.open(os.getenv("TEMP") .. "\\thumb_dbg.log", "a")
-	if f then
-		f:write(os.date("%H:%M:%S") .. " " .. table.concat({...}, " ") .. "\n")
-		f:close()
-	end
-end
--- [[ /TEMP-DEBUG ]]
+local dbg = function() end
 
 local mpv_path
 local mpv_async_id = nil

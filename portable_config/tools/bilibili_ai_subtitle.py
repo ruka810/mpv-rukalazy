@@ -196,6 +196,12 @@ def fetch_subtitle(bvid: str, page: int, jar, ua: str, referer: str) -> tuple[st
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description="Fetch Bilibili AI subtitles as SRT")
     parser.add_argument("--bvid", required=True)
     parser.add_argument("--page", type=int, default=1)

@@ -1,5 +1,4 @@
 local mp = require 'mp'
-local utils = require 'mp.utils'
 
 local refresh_overlay = mp.create_osd_overlay('ass-events')
 refresh_overlay.z = 1
@@ -9,6 +8,7 @@ local refresh_timer = nil
 local refresh_fps = 0
 local nonce = 0
 local observed_paused = false
+local observed_buffering = false
 local observed_vod_active = false
 local observed_live_active = false
 local frames = 0
@@ -24,15 +24,14 @@ local function target_fps()
 end
 
 local function status(path)
-    local value = mp.get_property(path, '')
-    local decoded = value ~= '' and utils.parse_json(value) or nil
-    return type(decoded) == 'table' and decoded or {}
+    local value = mp.get_property_native(path)
+    return type(value) == 'table' and value or {}
 end
 
 local function has_moving_danmaku()
     local vod = status('user-data/bilibili_danmaku/vod-render-status')
     observed_vod_active = vod.active == true
-    if observed_vod_active and not observed_paused then return true end
+    if observed_vod_active and not observed_paused and not observed_buffering then return true end
     local live = status('user-data/bilibili_danmaku/live-render-status')
     observed_live_active = live.active == true
     return observed_live_active
@@ -105,6 +104,10 @@ mp.observe_property('user-data/bilibili_danmaku/vod-render-status', 'native', up
 mp.observe_property('user-data/bilibili_danmaku/live-render-status', 'native', update_driver)
 mp.observe_property('pause', 'bool', function(_, value)
     observed_paused = value == true
+    update_driver()
+end)
+mp.observe_property('paused-for-cache', 'bool', function(_, value)
+    observed_buffering = value == true
     update_driver()
 end)
 mp.observe_property('display-fps', 'number', update_driver)

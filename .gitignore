@@ -1,6 +1,12 @@
+# 运行时二进制、模型与编译产物（随 Release 压缩包分发，不纳入 Git 源码仓库）
 *.exe
+*.com
 *.dll
+*.pyd
+*.cat
 *.onnx
+*.engine
+*.engine.cache
 *.bin
 *.pth
 *.safetensors
@@ -20,36 +26,55 @@
 *.flac
 *.srt
 *.ass
-vs-plugins/vsmlrt-cuda/
 
-# 配置备份（installer/backup-config.bat 生成，仅本机）
+# 便携 Python 与 VapourSynth 运行环境（归 Release 打包，不纳入 Git）
+Lib/
+Scripts/
+vs-plugins/
+vs-coreplugins/
+vs-scripts/
+vsgenstubs4/
+vsgenstubs.py
+vsrepo.py
+get-pip.py
+portable.vs
+python314._pth
+mpv_manual.pdf
+mpv-docs.rst
+MANIFEST.in
+
+# 备份、打包输出与临时截图（仅本机）
 _backup/
+_release/
+.screenshots/
 
-# 运行时缓存与播放状态（每个人不同，不纳入版本库）
+# 运行时缓存与个人播放状态（每个人不同，不纳入版本库）
 portable_config/_cache/
 portable_config/cache/
 portable_config/watch_later/
 portable_config/saved-props.json
 portable_config/live-favorites.json
 portable_config/tools/*.lock
+portable_config/bilibili_danmaku_state.conf
 portable_config/scripts/bilibili_danmaku_state.conf
 
-# Chrome Cookie 桥的构建产物、依赖与签名私钥
+# Chrome Cookie 桥的构建产物、运行期依赖与签名私钥
 portable_config/tools/chrome_cookie_bridge/extension.pem
 portable_config/tools/chrome_cookie_bridge/extension.crx
 portable_config/tools/chrome_cookie_bridge/extension.zip
 portable_config/tools/chrome_cookie_bridge/com.mpv_lazy.cookie_bridge.json
+portable_config/tools/chrome_cookie_bridge/publish_*/
+portable_config/tools/chrome_cookie_bridge/vendor/
 portable_config/tools/chrome_cookie_bridge/host/bin/
 portable_config/tools/chrome_cookie_bridge/host/obj/
 portable_config/tools/chrome_cookie_bridge/pot_provider_src/**/node_modules/
 portable_config/tools/chrome_cookie_bridge/pot_provider_src/**/build/
 
-# Python / 编辑器 / 个人文档
+# Python 缓存 / 编辑器 / 个人文档
 __pycache__/
 *.pyc
 *.pyo
 .trae/
 .vscode/
-.idea/
 *.pptx
 test_speech.mp4

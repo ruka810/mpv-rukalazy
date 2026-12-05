@@ -1,17 +1,20 @@
 #!/bin/sh
-# 提交前检查：阻止把个人数据 / 运行时文件 / 密钥提交到仓库。
+# 提交前检查：阻止把个人数据 / 运行时二进制 / 显卡缓存 / 密钥提交到仓库。
 # 启用方式（每个克隆执行一次）：
 #   git config core.hooksPath .githooks
 # 临时跳过：git commit --no-verify
 
 blocked=""
 
-# 拦截：日志/密钥/缓存/临时文件、个人媒体、Python 缓存、
-# mpv 与脚本运行时状态、Cookie 桥生成物、编辑器与个人文档。
+# 拦截：日志/密钥/缓存/临时文件、个人媒体、Python 运行库与缓存、
+# 显卡 TensorRT 引擎缓存、mpv 与脚本运行时状态、Cookie 桥构建物、编辑器与个人文档。
 while IFS= read -r f; do
     [ -z "$f" ] && continue
     case "$f" in
         *.log|*.pem|*.crx|*.pdb|*.pyc|*.pyo|*.bak|*.orig|*.rej|*.tmp)
+            blocked="$blocked
+  $f" ;;
+        *.exe|*.com|*.dll|*.pyd|*.engine|*.engine.cache|*.onnx|*.bin)
             blocked="$blocked
   $f" ;;
         *.mp4|*.mkv|*.wav|*.flac|*.srt|*.ass)
@@ -20,16 +23,19 @@ while IFS= read -r f; do
         *__pycache__/*|*/__pycache__/*)
             blocked="$blocked
   $f" ;;
-        portable_config/_cache/*|portable_config/cache/*|portable_config/watch_later/*|_backup/*)
+        Lib/*|Scripts/*|vs-plugins/*|_backup/*|_release/*|.screenshots/*)
+            blocked="$blocked
+  $f" ;;
+        portable_config/_cache/*|portable_config/cache/*|portable_config/watch_later/*)
             blocked="$blocked
   $f" ;;
         portable_config/saved-props.json|portable_config/live-favorites.json)
             blocked="$blocked
   $f" ;;
-        portable_config/tools/*.lock|portable_config/scripts/bilibili_danmaku_state.conf)
+        portable_config/tools/*.lock|portable_config/bilibili_danmaku_state.conf|portable_config/scripts/bilibili_danmaku_state.conf)
             blocked="$blocked
   $f" ;;
-        portable_config/tools/chrome_cookie_bridge/*.pem|portable_config/tools/chrome_cookie_bridge/*.crx|portable_config/tools/chrome_cookie_bridge/com.mpv_lazy.cookie_bridge.json)
+        portable_config/tools/chrome_cookie_bridge/*.pem|portable_config/tools/chrome_cookie_bridge/*.crx|portable_config/tools/chrome_cookie_bridge/com.mpv_lazy.cookie_bridge.json|portable_config/tools/chrome_cookie_bridge/vendor/*|portable_config/tools/chrome_cookie_bridge/host/bin/*|portable_config/tools/chrome_cookie_bridge/host/obj/*)
             blocked="$blocked
   $f" ;;
         .trae/*|.vscode/*|*.pptx)
@@ -41,7 +47,7 @@ $(git diff --cached --name-only --diff-filter=ACM)
 EOF
 
 if [ -n "$blocked" ]; then
-    echo "✗ 提交被阻止：检测到个人 / 运行时 / 隐私文件"
+    echo "✗ 提交被阻止：检测到个人 / 运行时 / 二进制缓存文件"
     printf '%s\n' "$blocked"
     echo ""
     echo "请取消暂存后重试："

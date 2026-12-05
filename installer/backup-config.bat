@@ -22,7 +22,7 @@ set "COUNT=0"
 echo Backing up personal settings...
 echo.
 
-for %%F in (mpv.conf script-opts.conf input_uosc.conf menu.conf profiles.conf saved-props.json live-favorites.json) do (
+for %%F in (mpv.conf script-opts.conf input_uosc.conf menu.conf profiles.conf saved-props.json live-favorites.json sub_color_presets.json sub_outline_color_presets.json bilibili_danmaku_state.conf) do (
     if exist "%ROOT%\portable_config\%%F" (
         copy /y "%ROOT%\portable_config\%%F" "%DEST%\portable_config\%%F" >nul
         echo   + portable_config\%%F

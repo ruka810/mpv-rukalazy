@@ -68,8 +68,12 @@ local function title_for_kind(kind)
     })[kind] or '流画质'
 end
 
+local function abort_cmd(handle)
+    if handle ~= nil then pcall(mp.abort_async_command, handle) end
+end
+
 local function clear_source()
-    if auto_dvr_probe_abort then auto_dvr_probe_abort(); auto_dvr_probe_abort = nil end
+    if auto_dvr_probe_abort then abort_cmd(auto_dvr_probe_abort); auto_dvr_probe_abort = nil end
     auto_dvr_probe_key = nil
     source_url, source_kind, source_entry_id, latest_formats = nil, nil, nil, nil
     selected_format_id, selected_selector, selected_actual_id = nil, nil, nil
@@ -105,7 +109,7 @@ local function remember_source()
         source_url, source_kind = discovered_url, discovered_kind
         source_entry_id = playlist_entry_id
         if source_changed then
-            if auto_dvr_probe_abort then auto_dvr_probe_abort(); auto_dvr_probe_abort = nil end
+            if auto_dvr_probe_abort then abort_cmd(auto_dvr_probe_abort); auto_dvr_probe_abort = nil end
             auto_dvr_probe_key = nil
             latest_formats = nil
             if discovered_url ~= pending_reload_url then
@@ -131,11 +135,20 @@ local function remember_source()
 end
 
 local function proxy_args(args)
-    local options = mp.get_property_native('ytdl-raw-options') or {}
-    if type(options.proxy) == 'string' and options.proxy ~= '' then
-        table.insert(args, '--proxy')
-        table.insert(args, options.proxy)
+    -- 仅对 YouTube 画质查询附加代理，Bilibili 直播与点播始终直连。
+    if source_kind ~= 'youtube-video' and source_kind ~= 'youtube-live' then
+        return args
     end
+    local proxy = mp.get_property('http-proxy') or ''
+    if proxy == '' then
+        local router_proxy = mp.get_property_native('user-data/proxy_router/proxy')
+        if type(router_proxy) == 'string' then proxy = router_proxy end
+    end
+    if proxy ~= '' then
+        table.insert(args, '--proxy')
+        table.insert(args, proxy)
+    end
+    return args
 end
 
 local function is_real_video(format)
@@ -433,15 +446,15 @@ local function bilibili_quality_rank(format, name)
         if lower:find('60', 1, true) then bonus = bonus + 1 end
         return height * 100 + bonus
     end
-    if lower:find('8k', 1, true) then return 1000 end
-    if lower:find('4k', 1, true) then return 900 end
-    if lower:find('2k', 1, true) then return 800 end
-    if lower:find('原画', 1, true) then return 700 end
-    if lower:find('蓝光', 1, true) then return 600 end
-    if lower:find('超清', 1, true) then return 500 end
-    if lower:find('高清', 1, true) then return 400 end
-    if lower:find('流畅', 1, true) then return 100 end
-    return tonumber(format.height) or 0
+    if lower:find('8k', 1, true) then return 432000 end
+    if lower:find('4k', 1, true) then return 216000 end
+    if lower:find('2k', 1, true) then return 144000 end
+    if lower:find('原画', 1, true) then return 120000 end
+    if lower:find('蓝光', 1, true) then return 108000 end
+    if lower:find('超清', 1, true) then return 72000 end
+    if lower:find('高清', 1, true) then return 48000 end
+    if lower:find('流畅', 1, true) then return 36000 end
+    return (tonumber(format.height) or 0) * 100
 end
 
 local function bilibili_route_protocol(format)
@@ -941,6 +954,23 @@ local function maybe_select_bilibili_dvr_hls()
     if not key or auto_dvr_probe_key == key then return end
     auto_dvr_probe_key = key
 
+    local function inspect_formats(formats)
+        if type(formats) ~= 'table' then return end
+        local route = live_auto_hls_format(formats)
+        local fallback_route = live_auto_flv_format(formats)
+        if route then
+            probe_hls_dvr_route(route, fallback_route, key)
+        elseif current_live_transport() == 'HLS' and fallback_route then
+            reload_with_selector('__auto__', fallback_route, 'FLV')
+        end
+    end
+
+    local cached_info = ytdl_info()
+    if cached_info and type(cached_info.formats) == 'table' and #cached_info.formats > 0 then
+        inspect_formats(cached_info.formats)
+        return
+    end
+
     local url = source_url
     local args = {
         bridge, '--no-playlist', '--no-warnings', '--no-progress',
@@ -952,7 +982,7 @@ local function maybe_select_bilibili_dvr_hls()
         name = 'subprocess', args = args, playback_only = false, capture_stdout = true, capture_stderr = true,
     }, function(success, result, error)
         auto_dvr_probe_abort = nil
-        if key ~= automatic_dvr_key() or current_live_transport() == 'HLS' or selected_format_id ~= nil then return end
+        if key ~= automatic_dvr_key() or selected_format_id ~= nil then return end
         if not success or not result or result.status ~= 0 then
             mp.msg.verbose('[web_quality] Bilibili DVR format probe failed: ' .. tostring(error or (result and result.stderr) or 'unknown error'))
             return
@@ -960,13 +990,7 @@ local function maybe_select_bilibili_dvr_hls()
 
         local data = utils.parse_json(result.stdout or '')
         if type(data) ~= 'table' or type(data.formats) ~= 'table' then return end
-        local route = live_auto_hls_format(data.formats)
-        local fallback_route = live_auto_flv_format(data.formats)
-        if route then
-            probe_hls_dvr_route(route, fallback_route, key)
-        elseif current_live_transport() == 'HLS' and fallback_route then
-            reload_with_selector('__auto__', fallback_route, 'FLV')
-        end
+        inspect_formats(data.formats)
     end)
 end
 
@@ -975,7 +999,7 @@ local function fetch_formats()
         update_menu(failed_items('当前不是 Bilibili 或 YouTube 网页媒体'))
         return
     end
-    if query_abort then query_abort() end
+    if query_abort then abort_cmd(query_abort); query_abort = nil end
     if query_timeout then query_timeout:kill(); query_timeout = nil end
     query_serial = query_serial + 1
     local serial = query_serial
@@ -1021,7 +1045,7 @@ local function fetch_formats()
         -- Invalidate the asynchronous callback before aborting it.  Some mpv
         -- builds still invoke the subprocess callback after cancellation.
         query_serial = query_serial + 1
-        query_abort()
+        abort_cmd(query_abort)
         query_abort = nil
         query_timeout = nil
         update_menu(failed_items('读取网页媒体画质超时，请稍后重试'))
@@ -1101,7 +1125,7 @@ mp.register_event('file-loaded', function()
     maybe_select_bilibili_dvr_hls()
 end)
 mp.register_event('end-file', function()
-    if query_abort then query_abort(); query_abort = nil end
+    if query_abort then abort_cmd(query_abort); query_abort = nil end
     if query_timeout then query_timeout:kill(); query_timeout = nil end
     if reload_start_seen and (restore_ytdl_format ~= nil or reload_uses_direct_route) then
         if restore_ytdl_format ~= nil then mp.set_property('ytdl-format', restore_ytdl_format) end
@@ -1114,12 +1138,15 @@ mp.register_event('end-file', function()
     -- idle-active observer below handles actual Stop/idle transitions.
 end)
 mp.register_event('shutdown', function()
-    if query_abort then query_abort() end
-    if query_timeout then query_timeout:kill() end
+    if query_abort then abort_cmd(query_abort); query_abort = nil end
+    if query_timeout then query_timeout:kill(); query_timeout = nil end
     abandon_pending_playlist_swap()
     clear_source()
 end)
 
+mp.observe_property('idle-active', 'bool', function(_, value)
+    if value then clear_source() end
+end)
 mp.observe_property('user-data/web_source/context', 'native', function()
     remember_source()
 end)

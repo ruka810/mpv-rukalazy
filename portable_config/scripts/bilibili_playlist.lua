@@ -70,11 +70,8 @@ local function is_bilibili_collection_url(url)
 end
 
 local function add_proxy(args)
-    local options = mp.get_property_native('ytdl-raw-options') or {}
-    if type(options.proxy) == 'string' and options.proxy ~= '' then
-        table.insert(args, '--proxy')
-        table.insert(args, options.proxy)
-    end
+    -- Bilibili API 请求始终直连，不跟随海外代理配置。
+    return args
 end
 
 local function bilibili_fetch_args(url, output)
@@ -96,11 +93,8 @@ local function bilibili_fetch_args(url, output)
 end
 
 local function add_ytdlp_proxy_and_cookie(args)
-    local options = mp.get_property_native('ytdl-raw-options') or {}
-    if type(options.proxy) == 'string' and options.proxy ~= '' then
-        table.insert(args, '--proxy')
-        table.insert(args, options.proxy)
-    end
+    -- Bilibili 播放列表查询走直连，避免未开启 Clash 时被代理端口阻塞。
+    return args
 end
 
 local function cleanup_generated_files()
@@ -270,7 +264,17 @@ local function request_bilibili_title(bvid, callback)
     end)
 end
 
-local function preload_flat_entry_titles(entries, callback)
+local active_title_handles = {}
+
+local function cancel_title_requests()
+    for handle in pairs(active_title_handles) do
+        pcall(mp.abort_async_command, handle)
+    end
+    active_title_handles = {}
+end
+
+local function preload_flat_entry_titles(token, entries, callback)
+    cancel_title_requests()
     local queue = {}
     for _, entry in ipairs(entries) do
         if entry.needs_title then table.insert(queue, entry) end
@@ -279,21 +283,28 @@ local function preload_flat_entry_titles(entries, callback)
 
     local next_index, active, completed = 1, 0, 0
     local max_concurrent = 6
+    local finished = false
     local function launch_next()
+        if finished or token ~= request_id then return end
         while active < max_concurrent and next_index <= #queue do
             local entry = queue[next_index]
             next_index = next_index + 1
             active = active + 1
-            request_bilibili_title(entry.bvid, function(title)
+            local handle
+            handle = request_bilibili_title(entry.bvid, function(title)
+                if handle then active_title_handles[handle] = nil end
+                if finished or token ~= request_id then return end
                 if title and title ~= '' then entry.title = title end
                 active = active - 1
                 completed = completed + 1
                 if completed == #queue then
+                    finished = true
                     callback()
                 else
                     launch_next()
                 end
             end)
+            if handle then active_title_handles[handle] = true end
         end
     end
     launch_next()
@@ -356,9 +367,8 @@ local function run_view_request(hook, token, source_path, bvid, requested_page)
 
         if entries then
             load_preloaded_playlist(source_path, token, bvid, entries, selected_index, kind)
-        elseif token == request_id then
-            mp.osd_message('未读取到 Bilibili 合集，保留原视频/分P', 3)
-            if error then mp.msg.verbose('[bilibili_playlist] Metadata request failed: ' .. tostring(error)) end
+        elseif token == request_id and (not success or not result or result.status ~= 0 or not video) then
+            mp.msg.verbose('[bilibili_playlist] Metadata request failed: ' .. tostring(error or (result and result.status) or 'invalid response'))
         end
         hook:cont()
     end)
@@ -379,13 +389,14 @@ local function run_flat_playlist_request(hook, token, source_path)
         local data = success and result and result.status == 0 and utils.parse_json(result.stdout or '') or nil
         local entries = data and make_flat_playlist_entries(data) or nil
         if entries then
-            preload_flat_entry_titles(entries, function()
+            preload_flat_entry_titles(token, entries, function()
                 load_preloaded_playlist(source_path, token, 'collection', entries, 1, 'collection')
                 hook:cont()
             end)
             return
-        elseif error and token == request_id then
-            mp.msg.verbose('[bilibili_playlist] Flat playlist metadata request failed: ' .. tostring(error))
+        elseif token == request_id then
+            mp.osd_message('未读取到 Bilibili 合集，保留原链接播放', 3)
+            if error then mp.msg.verbose('[bilibili_playlist] Flat playlist metadata request failed: ' .. tostring(error)) end
         end
         hook:cont()
     end)
@@ -411,9 +422,12 @@ mp.add_hook('on_load', 5, function(hook)
     if is_collection and not utils.file_info(ytdlp) then return end
 
     request_id = request_id + 1
+    cancel_title_requests()
     local token = request_id
     hook:defer()
-    mp.osd_message('正在读取 Bilibili 合集标题', 2)
+    if is_collection then
+        mp.osd_message('正在读取 Bilibili 合集标题', 2)
+    end
     if bvid then
         run_view_request(hook, token, source_path, bvid, requested_page)
     else

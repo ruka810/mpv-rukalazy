@@ -9,7 +9,7 @@ const SITE_DOMAINS = {
 
 const RECONNECT_ALARM = 'mpv-cookie-bridge-reconnect';
 const HEARTBEAT_MS = 15_000;
-const FAST_RETRY_MS = 2_000;
+const RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
 const NATIVE_READY_TIMEOUT_MS = 5_000;
 const HEALTH_TIMEOUT_MS = 1_500;
 
@@ -19,11 +19,14 @@ let nativeReady = false;
 let nativeReadyPromise;
 let resolveNativeReady;
 let retryTimer;
+let retryAttempt = 0;
+let currentBridgeState = 'starting';
 let nativeReadyTimer;
 let heartbeatTimer;
 let connectInFlight = false;
 
 function setBridgeState(state) {
+  currentBridgeState = state;
   const details = {
     connected: { badge: '', title: 'mpv Chrome Cookie Bridge connected' },
     starting: { badge: '', title: 'mpv Chrome Cookie Bridge is waiting for the local bridge' },
@@ -35,12 +38,19 @@ function setBridgeState(state) {
   void chrome.action.setTitle({ title: detail.title });
 }
 
-function scheduleReconnect(delay = FAST_RETRY_MS) {
+function nextRetryDelay() {
+  const index = Math.min(retryAttempt, RETRY_DELAYS_MS.length - 1);
+  retryAttempt = Math.min(retryAttempt + 1, RETRY_DELAYS_MS.length - 1);
+  return RETRY_DELAYS_MS[index];
+}
+
+function scheduleReconnect(delay) {
+  const waitMs = typeof delay === 'number' ? delay : nextRetryDelay();
   clearTimeout(retryTimer);
   retryTimer = setTimeout(() => {
     retryTimer = undefined;
     void connect();
-  }, delay);
+  }, waitMs);
 }
 
 function stopHeartbeat() {
@@ -133,7 +143,7 @@ async function bridgeHealthy() {
 async function connect() {
   if (connectInFlight || socket?.readyState === WebSocket.OPEN || socket?.readyState === WebSocket.CONNECTING) return;
   connectInFlight = true;
-  setBridgeState('starting');
+  if (currentBridgeState !== 'nativeError') setBridgeState('starting');
   try {
     const nativeAvailable = await ensureNativeBridge();
     if (!await bridgeHealthy()) {
@@ -146,6 +156,7 @@ async function connect() {
     socket = candidate;
     candidate.addEventListener('open', () => {
       if (socket !== candidate) return;
+      retryAttempt = 0;
       candidate.send(JSON.stringify({ type: 'hello', version: BRIDGE_PROTOCOL }));
       setBridgeState('connected');
       startHeartbeat();

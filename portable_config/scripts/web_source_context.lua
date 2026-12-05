@@ -17,6 +17,7 @@ local function classify_url(value)
     if host == 'live.bilibili.com' and (
         value:match('^https?://live%.bilibili%.com/%d+')
         or value:match('^https?://live%.bilibili%.com/blanc/%d+')
+        or value:match('^https?://live%.bilibili%.com/h5/%d+')
     ) then
         return 'bilibili-live'
     end
@@ -152,7 +153,7 @@ local function refresh_from_ytdl()
     local url, kind, origin = ytdl_page_url()
     if not url then return end
     local _, entry_id = current_playlist_entry()
-    if context and context.url == url and tostring(context.entry_id) == tostring(entry_id) then
+    if context and context.url == url and context.kind == kind and tostring(context.entry_id) == tostring(entry_id) then
         return
     end
     set_context(url, kind, entry_id, origin)

@@ -15,7 +15,6 @@ local session_id = string.format('%d-%d', os.time(), math.random(1, 0x7fffffff))
 local shutting_down = false
 local status_request = nil
 local status_serial = 0
-local temp_dir = os.getenv('TEMP') or os.getenv('TMP') or mp.command_native({ 'expand-path', '~~/cache' })
 
 local function quote_win_arg(arg)
     local value = tostring(arg or '')
@@ -136,20 +135,16 @@ local function run_bridge_detached(args)
 end
 
 local function stop_status_request()
-    if status_request and status_request.timer then status_request.timer:kill() end
+    if not status_request then return end
+    if status_request.timer then status_request.timer:kill() end
+    if status_request.handle ~= nil then pcall(mp.abort_async_command, status_request.handle) end
     status_request = nil
 end
 
-local function ps_quote(value)
-    return "'" .. value:gsub("'", "''") .. "'"
-end
-
-local function read_file(path)
-    local file = io.open(path, 'rb')
-    if not file then return nil end
-    local data = file:read('*all')
-    file:close()
-    return data
+local function has_node_binary()
+    if type(node) ~= 'string' or node == '' then return false end
+    if node:find('[/\\]') then return utils.file_info(node) ~= nil end
+    return true
 end
 
 local function show_status(data)
@@ -171,7 +166,7 @@ local function warm_cache()
 end
 
 local function start_pot_server()
-    if not utils.file_info(node) or not utils.file_info(pot_server) then
+    if not has_node_binary() or not utils.file_info(pot_server) then
         mp.msg.verbose('[web_cookie_refresh] Local YouTube PO-token server is unavailable')
         return
     end
@@ -194,35 +189,29 @@ local function report_status()
     stop_status_request()
     status_serial = status_serial + 1
     local serial = status_serial
-    local output = utils.join_path(temp_dir, string.format('mpv-cookie-status-%s-%d.json', session_id, serial))
-    os.remove(output)
-    local command = '$output = (& ' .. ps_quote(bridge) .. ' --status 2>&1 | Out-String); '
-        .. '[System.IO.File]::WriteAllText(' .. ps_quote(output) .. ', $output)'
-    spawn_detached_safe({
-        'powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', command,
-    })
-
-    local started = mp.get_time()
-    local request = { output = output }
+    local request = {}
     status_request = request
-    request.timer = mp.add_periodic_timer(0.1, function()
-        if shutting_down or serial ~= status_serial or status_request ~= request then
-            request.timer:kill()
-            return
-        end
-        local output_data = read_file(output)
-        if output_data and #output_data > 0 then
-            request.timer:kill()
-            status_request = nil
-            os.remove(output)
-            show_status(utils.parse_json(output_data))
-            return
-        end
-        if mp.get_time() - started >= 10 then
-            request.timer:kill()
-            status_request = nil
-            mp.osd_message('Chrome Cookie Bridge 状态查询超时', 3)
-        end
+
+    request.handle = mp.command_native_async({
+        name = 'subprocess',
+        args = { bridge, '--status' },
+        capture_stdout = true,
+        capture_stderr = true,
+        playback_only = false,
+    }, function(success, result)
+        if shutting_down or serial ~= status_serial or status_request ~= request then return end
+        if request.timer then request.timer:kill() end
+        status_request = nil
+        local output_data = (success and result and result.stdout) or ''
+        show_status(utils.parse_json(output_data))
+    end)
+
+    request.timer = mp.add_timeout(10, function()
+        if shutting_down or serial ~= status_serial or status_request ~= request then return end
+        status_serial = status_serial + 1
+        if request.handle ~= nil then pcall(mp.abort_async_command, request.handle) end
+        status_request = nil
+        mp.osd_message('Chrome Cookie Bridge 状态查询超时', 3)
     end)
 end
 

@@ -1,26 +1,26 @@
 # mpv-rukalazy
 
 > 基于 [hooke007/mpv_PlayKit](https://github.com/hooke007/mpv_PlayKit) 深度定制的 Windows mpv 懒人包。
-> 开箱即用，重点增强了 **Bilibili / YouTube 网页播放、实时字幕、弹幕、直播与画面补帧**。
+> 开箱即用，重点增强了 **Bilibili / YouTube 网页播放、分域名代理、实时字幕、弹幕、直播与画面补帧**。
 
 本项目是 [mpv](https://github.com/mpv-player/mpv) 的便携配置集合。把整个文件夹复制到任意盘符、任意目录即可运行，配置、字体、脚本、着色器都跟随目录，不写注册表（除非你主动运行注册脚本）。
 
-**适用环境**：Windows 10 / 11 64 位；补帧、超分与 Whisper CUDA 需要 NVIDIA 显卡。
+**适用环境**：Windows 10 / 11 64 位；DX12 补帧/超分兼容主流显卡，RTX TensorRT 补帧与 Whisper CUDA 需要 NVIDIA 显卡。
 
 - **详细安装与配置教程：[docs/使用教程.md](docs/使用教程.md)**
 - **下载：请到本仓库的 [Releases](../../releases) 获取完整懒人包（推荐）**
 
-> 仓库只存放文本配置与脚本，不包含 `mpv.exe`、`ffmpeg`、VapourSynth CUDA 运行库、Whisper 模型等大文件。**只克隆仓库是不能直接运行的**，请下载 Releases 里的完整压缩包。
+> **仓库与 Release 分层说明**：Git 仓库只跟踪源码、配置、脚本、工具、着色器、字体与文档（不含 `mpv.exe`、`yt-dlp.exe`、`Lib/`、`vs-plugins/`、CUDA 运行库、显卡 `.engine` 缓存等二进制大文件）。**只克隆仓库不能直接运行**，首次使用请从 Releases 下载压缩包；已有完整包时可直接用仓库源码覆盖更新脚本与配置。
 
 ---
 
 ## 三步开始
 
-1. **下载解压**：到 [Releases](../../releases) 下载全部分卷，用 7-Zip 解压 `.001` 到可写目录。
+1. **下载解压**：到 [Releases](../../releases) 下载标准版 `mpv-rukalazy-vX.Y.Z.7z`（单文件无需分卷），用 7-Zip 解压到可写目录。
 2. **安装 ffmpeg**：加入系统 `PATH`（包内不含）。
 3. **按需注册**：文件关联双击 `installer\mpv-register.bat`；要 Cookie 桥 / 浏览器投递再运行对应的 `.ps1`。
 
-代理端口不是 `10809` 的，先改 [首次配置 · 代理](#代理重要)，否则联网播放会失败。
+> **代理说明**：已升级为**分域名自动路由**——**B 站无需开启 Clash/代理即可直接播放与浏览器跳转**；仅 YouTube / Twitch / X 等海外站点自动走 `portable_config/script-opts.conf` 中配置的代理端口（默认 `127.0.0.1:10809`）。
 
 ---
 
@@ -43,75 +43,71 @@ B 站视频：弹幕 + uosc 控制栏 + 字幕轨道。
 | 功能 | 说明 |
 | --- | --- |
 | 便携配置 | 全部配置位于 `portable_config/`，换盘、换机器不影响 |
-| uosc 界面 | 现代化控制栏，额外集成弹幕、字幕颜色、直播画质等入口 |
-| 字幕颜色预设 | uosc 控制栏的字幕颜色按钮，选色后写入 `mpv.conf` 持久保存 |
-| 嵌入式歌词 | 自动读取内嵌歌词并显示 |
-| 窗口尺寸 OSD | `Ctrl+Shift+方向键` 微调窗口并显示尺寸 |
-| 文件关联 | `installer/mpv-register.bat` 一键注册（无需手动改注册表） |
-| 测试/纯净/跑分模式 | `installer/` 下的独立 bat，使用不同配置文件启动 |
+| uosc 深度定制 | 集成弹幕、字幕颜色、播放模式（顺序/单曲/乱序/列表循环）、纯净模式、窗口置顶、直播画质等入口 |
+| 字幕颜色面板 | 控制栏一键调色，支持实时预览条、常用颜色收藏夹、一键重置与剪贴板色号粘贴；通过 `saved-props.json` 持久保存（不改写 `mpv.conf`） |
+| 右键菜单提示框 | Win11 圆角深色悬浮提示，自动避让菜单防遮挡，准确标注每个 VF 滤镜与 GLSL 着色器的作用、适用片源与显卡开销 |
+| 输入法位置修复 | 收藏夹备注采用原生暗色输入框；uosc 搜索框与直播弹幕框同步 Windows 输入法候选框到光标位置 |
+| 嵌入式歌词 | 自动读取内嵌 LRC/纯文本歌词，支持双语同时间戳合并与 `[Chorus]` 标记保留 |
+| 窗口尺寸 OSD | `Ctrl+Shift+方向键` 微调窗口并显示像素尺寸；`Alt+1~4` 按屏幕面积缩放 |
+| 文件关联与多模式 | `installer/mpv-register.bat` 一键注册；另有纯净/测试/跑分启动脚本与一键配置备份 |
 
 ### Bilibili
 
 | 功能 | 快捷键 | 说明 |
 | --- | --- | --- |
-| 视频/直播弹幕 | `d` | 自动匹配 cid，支持 CDN 直链与网页地址；再按一次关闭 |
-| 弹幕设置 | `Ctrl+d` | 透明度、显示区域、字号，调整后持久保存 |
+| 视频/直播弹幕 | `d` | 自动匹配 cid，支持 CDN 直链与网页地址，底部/顶部/滚动弹幕全区域显示；再按关闭 |
+| 弹幕设置 | `Ctrl+d` | 透明度、显示区域、字号，调整即时生效并保存在 `portable_config/bilibili_danmaku_state.conf` |
 | 弹幕字号 | `Shift+↑ / Shift+↓` | 每次 ±10% |
-| 发送直播弹幕 | `b` | 需登录态（Chrome Cookie 桥） |
-| 实时字幕 | `q` | **B 站 AI 字幕优先**，没有 AI 字幕时回退到 Whisper；再按关闭 |
-| 实时翻译 | `w` | 仅翻译非中文字幕，不阻塞原字幕 |
-| 播放列表 | `Ctrl+v` / `Ctrl+Shift+v` | 当前分 P / 整个合集 |
-| 直播画质与线路 | 右键菜单 | 从 uosc 菜单选择当前直播可用的画质/线路 |
-| 直播进度同步 | `F5` | 重新对齐直播实时边缘 |
-| 刷新当前媒体 | `Ctrl+F5` | 直播断流或换线后重新加载 |
-| 收藏/播放列表切换 | `[` / `]` | 上一个 / 下一个文件或收藏 |
-| 浏览器「在 mpv 播放」 | [见教程](docs/使用教程.md#4-浏览器在-mpv-播放可选) | 油猴脚本 + 本地桥，把解析出的直链投递到新 mpv 窗口，并自动带弹幕 |
+| 发送直播弹幕 | `b` | 需登录态（Chrome Cookie 桥），支持全选/复制/剪切/粘贴、长文本滚动与发送超时保护 |
+| 实时字幕 | `q` | **B 站 AI 字幕优先**，没有 AI 字幕时回退到本地 Whisper；再按关闭并释放后台会话 |
+| 实时翻译 | `w` | 仅翻译非中文字幕，不阻塞原字幕，支持 `dict-chrome-ex` / `gtx` 双接口回退 |
+| 播放列表与收藏 | `v` / `[` / `]` | 播放列表与收藏夹分页管理，支持备注编辑、上一个/下一个切换 |
+| 剪贴板播放 | `Ctrl+v` / `Ctrl+Shift+v` | 仅播放当前分 P / 展开整个合集 |
+| 直播画质与线路 | 右键菜单 | 支持 B 站/YouTube 直播与点播画质/编码/协议筛选与自动 DVR 探测 |
+| 直播进度同步/刷新 | `F5` / `Ctrl+F5` | 对齐直播边缘 / 刷新断流媒体（自动还原原始网页地址与滤镜状态） |
+| 浏览器「在 mpv 播放」 | [见教程](docs/使用教程.md#4-浏览器在-mpv-播放可选) | 油猴脚本 + 本地桥，**无需开代理即可直连投递**到新 mpv 窗口并自动带弹幕 |
 
 ### YouTube 与其他网页视频
 
-- 内置 `yt-dlp.exe`，支持 YouTube、Bilibili 等站点。
-- **网页跳转慢或打不开时，复制链接在 mpv 里按 `Ctrl+v` 粘贴播放更快**（合集用 `Ctrl+Shift+v`）。
-- **Chrome Cookie 桥**：由 Chrome 扩展读取登录态 cookies，供会员内容、B 站 AI 字幕等使用；仅本机使用，不上传。
-- YouTube Mix/播放列表自动展开。
-- 网页媒体的画质/格式可在 uosc 菜单中切换。
+- **分域名智能代理路由（[proxy_router.lua](portable_config/scripts/proxy_router.lua)）**：B 站与国内直连站点不走代理，YouTube / Twitch / X 等海外站点自动启用代理并在端口不通时 OSD 提醒。
+- 内置 `yt-dlp.exe` 与 `deno.exe`；**网页跳转慢或打不开时，复制链接在 mpv 里按 `Ctrl+v` 粘贴播放更快**（合集用 `Ctrl+Shift+v`）。
+- **Chrome Cookie 桥**：由 Chrome 扩展经本机命名管道读取登录态 cookies，供会员内容、B 站 AI 字幕、直播弹幕发送等使用；仅本机使用，不上传。
+- YouTube Mix / Radio 播放列表自动按页队列展开（25 条），不影响普通播放列表。
 
-### 画面增强（可选，需 NVIDIA）
+### 画面增强（滤镜与着色器）
 
-- VapourSynth + vsmlrt-cuda：**RIFE 补帧**、超分。
-- mpv 着色器：Anime4K 等（`portable_config/shaders/`）。
-- 导出视频时若启用了补帧等 VS 滤镜，会自动改用 VSPipe 离线渲染，保留效果。
+- **GLSL 着色器**（`Ctrl+1` ~ `Ctrl+0`，`Ctrl+\`` 清空）：内置 Ani4Kv2、AniSD、FSRCNNX、NNEDI3、Anime4K、k7 Anime、高通 SGEDS、自适应锐化等，悬停菜单项可查看准确说明。
+- **VapourSynth 补帧与 AI 超分**（`!` ~ `&`，`~` 清空）：
+  - **标准版自带**：`MVTools_快速`（CPU）、`RIFE_DX12` / `DRBA_DX12` / `UAI_DX12`（DirectML/DX12，兼容 A/I/N 卡）。
+  - **可选 N 卡扩展包（`DLC-vsNV`）**：额外解锁 `RIFE_RTX` / `DRBA_RTX` / `UAI_RTX`（CUDA + TensorRT 加速）。
 
-### 截图与片段
+### 截图与片段导出
 
 | 快捷键 | 功能 |
 | --- | --- |
 | `Ctrl+s` | 原始画面截图（选择位置/格式） |
-| `Ctrl+S` | 渲染截图（带当前滤镜/着色器） |
-| `I` / `O` | 标记截取起点 / 导出片段 |
-| `Ctrl+Shift+i` / `Ctrl+Shift+o` | 渲染导出起点 / 导出带滤镜的片段 |
+| `Ctrl+S` | 渲染截图（带当前 VF 滤镜/着色器与超分倍数） |
+| `I` / `O` | 标记截取起点 / 快速导出片段（输入端精准寻址，MP4/MKV 内嵌与外挂字幕同步） |
+| `Ctrl+Shift+i` / `Ctrl+Shift+o` | 渲染导出起点 / 导出带 VF 补帧与着色器的片段（遇超出 VS 滤镜范围的视频会自动跳过补帧继续导出其余滤镜/着色器） |
 
 ---
 
 ## 下载与安装
 
-### 1. 下载分卷并解压
+### 1. 选择并下载 Release 压缩包
 
-完整包约 3.4 GB，受 GitHub 单文件 2 GiB 限制，Release 里拆成了多个分卷（数量以 Release 页面为准）：
+为了避免每次下载 3.4 GB 的大体积分卷，Release 包已做**分层精简**（不再打包 3.5 GB 的 `vsmlrt-cuda` 和换卡即失效的本机 `.engine` 缓存）：
 
-```
-mpv-rukalazy-v1.0.0.7z.001
-mpv-rukalazy-v1.0.0.7z.002
-...
-```
+| 包名 | 定位 | 包含内容 | 是否分卷 |
+| --- | --- | --- | --- |
+| `mpv-rukalazy-vX.Y.Z.7z` | **标准完整包（推荐）** | 全部基础程序、配置、脚本、着色器、字体、Cookie 桥及 DX12 补帧/超分 ONNX 模型 | **单文件**（无需分卷） |
+| `mpv-rukalazy-vX.Y.Z-lite.7z` | 轻量版（可选） | 在标准版基础上去掉约 488 MB 的 ONNX 模型，适合纯看片/着色器/在线视频用户 | **单文件** |
+| `DLC-vsNV`（可选扩展包） | N 卡 TensorRT 加速 | 仅含 `vs-plugins/vsmlrt-cuda` 与 CUDA 插件（也可直接用上游 `mpv_PlayKit` 的 `DLC-vsNV`），解压覆盖到根目录即可解锁 RTX 滤镜 | 仅扩展包按需分卷 |
 
-到 [Releases](../../releases) 把**全部分卷**下载到同一个文件夹，然后：
+解压到**普通可写目录**（例如 `D:\mpv-rukalazy\`）：
 
-1. 右键 `.001` → 7-Zip → 「解压到当前文件夹」，目标目录例如 `D:\mpv-rukalazy\`。
-2. 其余分卷会被自动读取，**不要**单独解压或改名。
-3. 缺任何一个分卷都会报「无法打开压缩包」。
-
-> 需要先装 [7-Zip](https://www.7-zip.org/)（Windows 自带的解压不支持 7z 分卷）。
-> 解压到**可写目录**：不要放 `C:\Program Files` 等需要管理员权限的位置，也不要放 OneDrive 等会同步/占位的目录；脚本需要在该目录内写缓存和日志。
+> - 请使用 [7-Zip](https://www.7-zip.org/) 解压；如遇旧版分卷 `.001/.002`，把全部分卷放同目录后右键 `.001` 解压即可。
+> - 不要放到 `C:\Program Files` 或 OneDrive 同步目录；脚本需要在目录内写缓存和日志。
 
 ### 2. 安装必需依赖：ffmpeg
 
@@ -144,8 +140,6 @@ powershell -ExecutionPolicy Bypass -File "D:\mpv-rukalazy\portable_config\tools\
 powershell -ExecutionPolicy Bypass -File "D:\mpv-rukalazy\portable_config\tools\chrome_cookie_bridge\install_native_host.ps1"
 ```
 
-> 只播放本地视频的话，可以只做第 1 项，或者什么都不做。Cookie 桥、浏览器投递按需再装。
-
 ### 5. 可选组件
 
 按需安装，不装也能正常播放本地文件：
@@ -156,38 +150,37 @@ powershell -ExecutionPolicy Bypass -File "D:\mpv-rukalazy\portable_config\tools\
 | Tampermonkey + 投递脚本 | 在浏览器里点按钮，用 mpv 播放网页视频 | 见 [教程 · 浏览器投递](docs/使用教程.md#4-浏览器在-mpv-播放可选) |
 | Node.js 18+ | YouTube PO Token（不装可能影响部分 YouTube 视频） | <https://nodejs.org/>，装完在 `PATH` 中 |
 | whisper.cpp CUDA + 模型 | B 站没有 AI 字幕时的实时字幕 | 见 [教程 · Whisper](docs/使用教程.md#5-whisper-实时字幕可选) |
-| NVIDIA 显卡驱动 | RIFE 补帧 / 超分 / Whisper CUDA | 官方驱动即可 |
+| NVIDIA 显卡驱动 + `DLC-vsNV` | `RIFE_RTX` / `DRBA_RTX` / `UAI_RTX` 与 Whisper CUDA | 见上文 Release 扩展包 |
 
 ---
 
 ## 首次配置要改的地方
 
-### 代理（重要）
+### 代理设置（已升级为分域名自动路由）
 
-`portable_config/mpv.conf` 默认给 yt-dlp 指定了本机代理：
+代理配置位于 `portable_config/script-opts.conf`：
 
 ```ini
-ytdl-raw-options=proxy=http://127.0.0.1:10809
+script-opts-append = proxy_router-proxy=http://127.0.0.1:10809
 ```
 
-- 用 Clash/V2Ray 等且端口正好是 `10809`：保持不动。
-- 端口不同：改成你的端口。
-- 不需要代理 / 直连：删除或注释这一行。
-
-否则 YouTube、Bilibili 等联网功能会因连不上代理而失败。
+- **B 站与国内站点**：自动直连，**不开 Clash Verge / 代理也能正常播放和浏览器跳转**。
+- **YouTube / Twitch / X 等海外站点**：自动启用上述代理；若你的代理软件端口不是 `10809`（例如 Clash 默认 `7897` 或 `7890`），只需把这里的端口号改成你的本机端口即可。
+- **完全不需要代理**：将 `proxy_router-proxy=` 留空或注释该行即可。
 
 ### 其他常用配置
 
 | 文件 | 作用 |
 | --- | --- |
-| `portable_config/mpv.conf` | 画质、代理、字幕字体、截图路径等主配置 |
-| `portable_config/script-opts.conf` | 脚本参数（yt-dlp 路径、弹幕默认值、Whisper 路径） |
+| `portable_config/mpv.conf` | 画质、硬件解码、字幕字体、OSD 样式等主配置 |
+| `portable_config/script-opts.conf` | 脚本参数（分域名代理端口、Cookie 桥路径、全局记忆属性、弹幕默认值、Whisper 路径） |
 | `portable_config/input_uosc.conf` | 快捷键（含本项目新增的 `d/q/w/b/[`/`]` 等） |
-| `portable_config/profiles.conf` | 条件配置（按分辨率/帧率自动套用） |
+| `portable_config/profiles.conf` | 条件配置（按分辨率/帧率/HDR 自动套用） |
 | `portable_config/menu.conf` | 右键菜单项 |
+| `portable_config/sub_color_presets.json` | 字幕文字常用颜色预设（描边预设见 `sub_outline_color_presets.json`） |
 | `portable_config/scripts/uosc/` | uosc 界面及其扩展 |
 
-修改 `mpv.conf`、`script-opts.conf`、`input_uosc.conf` 后需重启 mpv 生效。
+修改 `.conf` 文件后需重启 mpv 生效。
 
 ---
 
@@ -204,10 +197,11 @@ ytdl-raw-options=proxy=http://127.0.0.1:10809
 | `Ctrl+v` / `Ctrl+Shift+v` | 播放剪贴板链接（当前视频 / 合集全部） |
 | `F5` / `Ctrl+F5` | 直播同步 / 刷新媒体 |
 | `[` / `]` | 上一个 / 下一个文件或收藏 |
-| `v` | 播放列表 |
-| `Ctrl+Shift+←/→/↑/↓` | 调整窗口尺寸 |
+| `v` | 播放列表与收藏夹 |
+| `Ctrl+Shift+←/→/↑/↓` | 微调窗口尺寸（`Alt+1~4` 按屏幕面积缩放） |
+| `I` / `O`、`Ctrl+Shift+i/o` | 普通片段导出 / 带 VF 与着色器渲染导出 |
 | `Ctrl+i` | 查看全部按键 |
-| 右键 | uosc 菜单（画质、轨道、弹幕等） |
+| 右键 | uosc 菜单（画质、滤镜、着色器、轨道、弹幕等） |
 
 完整按键见 `portable_config/input_uosc.conf`，或在 mpv 里按 `Ctrl+i`。
 
@@ -217,38 +211,58 @@ ytdl-raw-options=proxy=http://127.0.0.1:10809
 
 ```
 mpv-rukalazy/
-├─ mpv.exe / mpv.com / mpv-docs.rst    # 主程序与文档
-├─ yt-dlp.exe / deno.exe               # 在线视频解析
-├─ python.exe / Lib/                   # 便携 Python（脚本依赖）
-├─ portable.vs / vs-plugins/           # VapourSynth 与滤镜插件
-├─ portable_config/
-│  ├─ mpv.conf / profiles.conf         # 主配置
-│  ├─ input_uosc.conf / menu.conf      # 按键与菜单
-│  ├─ script-opts.conf                 # 脚本参数
+├─ mpv.exe / mpv.com / umpv.exe        # 主程序（仅 Release 包包含）
+├─ yt-dlp.exe / deno.exe               # 在线视频解析（仅 Release 包包含）
+├─ python.exe / Lib/                   # 便携 Python（仅 Release 包包含）
+├─ vs-coreplugins/ vs-plugins/         # VapourSynth 插件与模型（仅 Release 包包含）
+├─ portable_config/                    # ★ Git 仓库核心目录
+│  ├─ mpv.conf / profiles.conf         # 主配置与条件配置
+│  ├─ input_uosc.conf / menu.conf      # 按键与右键菜单
+│  ├─ script-opts.conf                 # 脚本参数与分域名代理
+│  ├─ sub_color_presets.json           # 字幕常用颜色预设
 │  ├─ fonts/  shaders/  vs/            # 字体、着色器、VS 脚本
-│  ├─ scripts/                         # Lua 脚本（B 站、字幕、直播、截取等）
-│  ├─ tools/                           # Python/PS 辅助工具、浏览器桥、油猴脚本
-│  └─ _cache/                          # 运行时缓存（可随时删除）
-├─ installer/                          # 文件关联、测试模式、协议注册等
-└─ _backup/                            # 配置备份（backup-config.bat 生成）
+│  ├─ scripts/                         # Lua 脚本（代理路由、B 站、字幕、直播、截取、uosc 等）
+│  ├─ tools/                           # Python/PS 辅助工具、浏览器桥、油猴脚本、测试套件
+│  └─ _cache/                          # 运行时缓存（可随时删除，不入 Git/Release）
+├─ installer/                          # 文件关联、备份脚本、Release 打包脚本、独立启动模式
+├─ docs/                               # 使用教程与界面截图
+└─ _backup/ / _release/                # 本机备份与打包产物（仅本机，不入 Git）
 ```
 
 ---
 
-## 更新与备份
+## 更新、备份与自行打 Release 包
 
-**改配置前、更新前，先双击 `installer\backup-config.bat`**：它会把 `mpv.conf`、`script-opts.conf`、`input_uosc.conf`、`menu.conf`、`profiles.conf`、`saved-props.json`、`live-favorites.json` 和弹幕设置按时间戳备份到 `_backup\config-<时间>\`，需要时按原路径拷回即可。
+### 备份与更新
 
-更新有两种方式：
-
-> **Releases 页面还没出新包，但仓库里已有新提交时，直接用仓库源码覆盖更新即可**：下载仓库 ZIP 覆盖 `portable_config/` 等功能目录，不需要等完整包重新打包上传。
+**改配置前、更新前，先双击 `installer\backup-config.bat`**：它会把 `mpv.conf`、`script-opts.conf`、`input_uosc.conf`、`menu.conf`、`profiles.conf`、`saved-props.json`、`live-favorites.json`、`sub_color_presets.json`、`sub_outline_color_presets.json` 和 `bilibili_danmaku_state.conf` 按时间戳备份到 `_backup\config-<时间>\`，需要时按原路径拷回即可。
 
 | 方式 | 适用 | 做法 |
 | --- | --- | --- |
-| **仓库源码覆盖（没新包时用这个）** | 只更新脚本/配置，不想重下 3.4 GB | 下载仓库 ZIP → 覆盖 `portable_config/` 等功能目录（[教程](docs/使用教程.md#用仓库源码覆盖更新不重下完整包)） |
-| 完整包 | 换了 mpv、滤镜、着色器等大件 | 下载新版分卷 → 解压到新目录 → 拷入备份的配置 |
+| **仓库源码覆盖（推荐日常更新）** | 只更新脚本/配置/着色器，无需重下整包 | 下载仓库 ZIP → 覆盖 `portable_config/`、`installer/`、`docs/`（[教程](docs/使用教程.md#用仓库源码覆盖更新不重下完整包)） |
+| Release 完整包 | 换了 `mpv.exe`、`python`、`vs-plugins` 等底层运行件 | 下载新版标准包 → 解压到新目录 → 拷回备份的个人配置 |
 
 yt-dlp 单独更新：`yt-dlp.exe -U`。
+
+### 开发者：构建 Release 压缩包
+
+项目内置了标准化打包脚本 [installer/pack-release.ps1](installer/pack-release.ps1)，自动剔除个人状态、日志、密钥、C# 编译中间产物、本机显卡 `.engine` 缓存与 3.5 GB 的 CUDA 运行库：
+
+```powershell
+# 预览标准版文件清单与体积（不实际压缩）
+.\installer\pack-release.ps1 -Version v1.1.0 -DryRun
+
+# 打出标准完整单卷包 → _release\mpv-rukalazy-v1.1.0.7z
+.\installer\pack-release.ps1 -Version v1.1.0
+
+# 打出轻量无模型包 → _release\mpv-rukalazy-v1.1.0-lite.7z
+.\installer\pack-release.ps1 -Version v1.1.0 -Mode lite
+
+# 单独打出可选 N 卡 CUDA/TensorRT 扩展包 → _release\mpv-rukalazy-v1.1.0-DLC-vsNV.7z.*
+.\installer\pack-release.ps1 -Version v1.1.0 -Mode cuda-dlc
+```
+
+> 建议克隆仓库后执行一次 `git config core.hooksPath .githooks`，启用提交前防呆检查，防止误把运行缓存、个人配置、`.engine` 或二进制大文件提交到 Git。
 
 ---
 
@@ -257,8 +271,8 @@ yt-dlp 单独更新：`yt-dlp.exe -U`。
 **Q：解压后双击 mpv.exe 没反应 / 一闪而过？**
 用 `mpv.com` 打开命令行查看报错；并确认目录可写、没有被杀毒软件拦截。
 
-**Q：网页链接打不开，提示 yt-dlp 相关错误？**
-先检查 `mpv.conf` 里的代理端口；再运行 `yt-dlp.exe -U` 更新解析器。
+**Q：B 站没开 Clash 能正常播放吗？YouTube 连不上怎么办？**
+B 站已默认直连，不开代理也能正常播放和浏览器投递。如果 YouTube 连不上，请检查 `portable_config/script-opts.conf` 中的 `proxy_router-proxy` 是否与你代理软件的 HTTP 端口一致，或执行 `yt-dlp.exe -U` 更新解析器。
 
 **Q：B 站 AI 字幕/直播弹幕用不了？**
 需要登录态。安装 Chrome Cookie 桥扩展并保持 Chrome 已登录 B 站，详见教程。
@@ -267,10 +281,10 @@ yt-dlp 单独更新：`yt-dlp.exe -U`。
 确认是 B 站视频/直播，并且按过 `d` 开启；CDN 直链也会自动识别 cid。
 
 **Q：YouTube 链接打不开 / 一直转圈跳不过去？**
-**直接把链接复制下来，在 mpv 里按 `Ctrl+v` 粘贴播放，比等浏览器跳转更快**（合集用 `Ctrl+Shift+v`）。也可以把地址粘进 mpv 窗口回车，或命令行 `mpv.exe "链接"`。
+**直接把链接复制下来，在 mpv 里按 `Ctrl+v` 粘贴播放，比等浏览器跳转更快**（合集用 `Ctrl+Shift+v`）。
 
-**Q：补帧/超分没效果？**
-需要 NVIDIA 显卡 + 最新驱动；AMD/Intel 上 CUDA 滤镜会自动跳过。
+**Q：为什么 `RIFE_RTX` / `DRBA_RTX` 没效果，但 `RIFE_DX12` 可用？**
+标准版默认不含 3.5 GB 的 `vsmlrt-cuda` 运行库。如需 RTX TensorRT 加速，请额外下载并覆盖 `DLC-vsNV` 扩展包（仅 NVIDIA 显卡支持）；AMD/Intel 或不想下大扩展包可直接使用 `MVTools_快速` 或 `*_DX12`。
 
 **Q：Whisper 没反应？**
 确认 `whisper-server.exe` 与模型路径正确（默认依次查找 `whisper_realtime-whisper_root`、包内 `whisper\`、当前盘符 `\whisper`）。

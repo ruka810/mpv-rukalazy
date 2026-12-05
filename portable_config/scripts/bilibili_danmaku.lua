@@ -8,6 +8,7 @@ local converter = mp.command_native({ 'expand-path', '~~/tools/danmaku2ass.py' }
 local vod_pipeline = mp.command_native({ 'expand-path', '~~/tools/bilibili_danmaku_pipeline.py' })
 local live_receiver = mp.command_native({ 'expand-path', '~~/tools/bilibili_live_danmaku.py' })
 local live_sender = mp.command_native({ 'expand-path', '~~/tools/bilibili_live_send.py' })
+local danmaku_input_script = mp.command_native({ 'expand-path', '~~/tools/uosc_danmaku_input.ps1' })
 local bridge = mp.command_native({ 'expand-path', '~~/tools/chrome_cookie_bridge/publish_v13/mpv-cookie-bridge.exe' })
 local bilibili_fetcher = mp.command_native({ 'expand-path', '~~/tools/chrome_cookie_bridge/bilibili_cookie_fetch.py' })
 local python = mp.command_native({ 'expand-path', '~~/../python.exe' })
@@ -54,6 +55,11 @@ local live_close_target = nil
 local live_close_binding_name = 'bilibili_danmaku-live-superchat-close'
 local update_open_menu = nil
 local live_send_in_progress = false
+local send_dialog_open = false
+local send_draft_text = ''
+local send_draft_source = ''
+local send_last_color = 0xFFFFFF
+local send_last_mode = 1
 local queue_live_normal = nil
 local renderer_instance = string.format('%d-%d', os.time(), math.random(1, 1000000000))
 local heartbeat_timer = nil
@@ -1023,12 +1029,18 @@ local function update_live_send_availability()
         return
     end
 
-    local kind, room_id = current_source_kind()
+    local kind, a, b = current_source_kind()
     mp.set_property_bool('user-data/bilibili_danmaku/available', kind ~= nil)
     mp.set_property('user-data/bilibili_danmaku/source-kind', kind or '')
-    local available = kind == 'live' and room_id ~= nil
+    local available = (kind == 'live' and a ~= nil) or (kind == 'video' and a ~= nil)
+    local source_key = ''
+    if kind == 'live' and a ~= nil then
+        source_key = 'room:' .. tostring(a)
+    elseif kind == 'video' and a ~= nil then
+        source_key = 'video:' .. tostring(a) .. ':p' .. tostring(b or 1)
+    end
     mp.set_property_bool('user-data/bilibili_danmaku/live-send-available', available)
-    mp.set_property('user-data/bilibili_danmaku/live-send-source', available and ('room:' .. tostring(room_id)) or '')
+    mp.set_property('user-data/bilibili_danmaku/live-send-source', source_key)
 end
 
 local function is_current_source(path)
@@ -1079,41 +1091,123 @@ local function run_async(args, callback)
     end)
 end
 
-local function send_live_danmaku(json)
-    local event = utils.parse_json(json or '')
-    local request_id = type(event) == 'table' and event.id or nil
-    local message = type(event) == 'table' and event.message or nil
-    local function reply(ok, error)
-        notify_uosc('live-danmaku-send-result', {id = request_id, ok = ok, error = error})
-    end
+local B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 
-    if type(request_id) ~= 'number' or type(message) ~= 'string' then return end
+local function b64_encode(data)
+    data = tostring(data or '')
+    return ((data:gsub('.', function(x)
+        local r, b = '', x:byte()
+        for i = 8, 1, -1 do r = r .. (b % 2 ^ i - b % 2 ^ (i - 1) > 0 and '1' or '0') end
+        return r
+    end) .. '0000'):gsub('%d%d%d?%d?%d?%d?', function(x)
+        if #x < 6 then return '' end
+        local c = 0
+        for i = 1, 6 do c = c + (x:sub(i, i) == '1' and 2 ^ (6 - i) or 0) end
+        return B64_CHARS:sub(c + 1, c + 1)
+    end) .. ({ '', '==', '=' })[#data % 3 + 1])
+end
+
+local function b64_decode(data)
+    data = tostring(data or ''):gsub('[^' .. B64_CHARS .. '=]', '')
+    return (data:gsub('.', function(x)
+        if x == '=' then return '' end
+        local r, f = '', (B64_CHARS:find(x, 1, true) - 1)
+        for i = 6, 1, -1 do r = r .. (f % 2 ^ i - f % 2 ^ (i - 1) > 0 and '1' or '0') end
+        return r
+    end):gsub('%d%d%d?%d?%d?%d?%d?%d?', function(x)
+        if #x ~= 8 then return '' end
+        local c = 0
+        for i = 1, 8 do c = c + (x:sub(i, i) == '1' and 2 ^ (8 - i) or 0) end
+        return string.char(c)
+    end))
+end
+
+local function format_mmss(seconds)
+    seconds = math.max(0, math.floor(tonumber(seconds) or 0))
+    local h = math.floor(seconds / 3600)
+    local m = math.floor((seconds % 3600) / 60)
+    local s = seconds % 60
+    if h > 0 then return string.format('%d:%02d:%02d', h, m, s) end
+    return string.format('%02d:%02d', m, s)
+end
+
+local function inject_local_vod_danmaku(message, progress_sec, color, mode_num)
+    if not active or not active.events or not active.stage then return end
+    local stage = active.stage
+    local font_size = active.font_size or stage.font_size or 38
+    local now_sec = current_vod_time(active) or progress_sec or 0
+    local start_t = math.max(0, now_sec)
+    local ev
+    if mode_num == 5 then
+        ev = {
+            mode = 'top',
+            start = start_t,
+            ['end'] = start_t + 4.5,
+            x = stage.width * 0.5,
+            y = font_size * 0.8,
+            color = color or 0xFFFFFF,
+            font_size = font_size,
+            text = message,
+        }
+    elseif mode_num == 4 then
+        ev = {
+            mode = 'bottom',
+            start = start_t,
+            ['end'] = start_t + 4.5,
+            x = stage.width * 0.5,
+            y = stage.height - font_size * 0.4,
+            color = color or 0xFFFFFF,
+            font_size = font_size,
+            text = message,
+        }
+    else
+        local text_w = estimate_text_width(message, font_size)
+        ev = {
+            mode = 'rtl',
+            start = start_t,
+            ['end'] = start_t + 8.0,
+            x_start = stage.width + 20,
+            x_end = -text_w - 20,
+            y = font_size * 1.4,
+            color = color or 0xFFFFFF,
+            font_size = font_size,
+            text = message,
+        }
+    end
+    local idx = upper_bound(active.events, start_t)
+    table.insert(active.events, idx, ev)
+    active.max_duration = math.max(active.max_duration or 8.0, ev['end'] - ev.start)
+    render_vod_overlay()
+end
+
+local function dispatch_danmaku_send(opts, on_done)
+    local message = tostring(opts.message or ''):gsub('[\r\n]+', ' ')
+    local color = tonumber(opts.color) or 0xFFFFFF
+    local mode_num = tonumber(opts.mode) or 1
     if live_send_in_progress then
-        reply(false, '正在发送弹幕，请稍候')
+        on_done(false, '正在发送弹幕，请稍候')
         return
     end
     if not message:match('%S') then
-        reply(false, '请输入弹幕')
-        return
-    end
-
-    local kind, room_id = current_source_kind()
-    if kind ~= 'live' or not room_id then
-        update_live_send_availability()
-        reply(false, '当前不是 Bilibili 直播间')
+        on_done(false, '请输入弹幕')
         return
     end
     if not utils.file_info(python) or not utils.file_info(live_sender) or not utils.file_info(bridge) then
-        reply(false, '直播弹幕发送组件不可用')
+        on_done(false, '弹幕发送组件不可用')
         return
     end
 
-    local send_state = live_state
-    if send_state and tostring(send_state.room_id) ~= tostring(room_id) then send_state = nil end
-    local pending_self_message = track_pending_self_message(send_state, request_id, message)
-    live_send_in_progress = true
-    run_async({python, live_sender, '--room', tostring(room_id), '--message', message, '--bridge', bridge},
-        function(result, process_error)
+    local kind, a, b, _, cid = current_source_kind()
+    if kind == 'live' and a then
+        local send_state = live_state
+        if send_state and tostring(send_state.room_id) ~= tostring(a) then send_state = nil end
+        local pending_self_message = track_pending_self_message(send_state, opts.request_id or 0, message)
+        live_send_in_progress = true
+        run_async({
+            python, live_sender, '--kind', 'live', '--room', tostring(a),
+            '--color', tostring(color), '--mode', tostring(mode_num),
+            '--message', message, '--bridge', bridge,
+        }, function(result, process_error)
             live_send_in_progress = false
             local payload = result and utils.parse_json(result.stdout or '') or nil
             if type(payload) == 'table' then
@@ -1124,19 +1218,152 @@ local function send_live_danmaku(json)
                     elseif enabled.normal and queue_live_normal then
                         pending_self_message.echoed = queue_live_normal(send_state, {
                             text = message,
-                            color = 0xFFFFFF,
+                            color = color,
                             is_self = true,
                         })
                     end
                 elseif pending_self_message then
                     remove_pending_self_message(send_state, pending_self_message)
                 end
-                reply(ok, ok and nil or tostring(payload.error or '弹幕发送失败'))
+                on_done(ok, ok and nil or tostring(payload.error or '直播弹幕发送失败'))
             else
                 remove_pending_self_message(send_state, pending_self_message)
-                reply(false, process_error or '弹幕发送失败')
+                on_done(false, process_error or '直播弹幕发送失败')
             end
         end)
+        return
+    end
+
+    if kind == 'video' and a then
+        local progress_sec = tonumber(opts.progress_sec) or mp.get_property_number('time-pos', 0) or 0
+        local progress_ms = math.max(0, math.floor(progress_sec * 1000 + 0.5))
+        local args = {
+            python, live_sender, '--kind', 'video',
+            '--bvid', tostring(a), '--page', tostring(b or 1),
+            '--progress', tostring(progress_ms),
+            '--color', tostring(color), '--mode', tostring(mode_num),
+            '--message', message, '--bridge', bridge,
+        }
+        if cid and tonumber(cid) and tonumber(cid) > 0 then
+            table.insert(args, '--cid')
+            table.insert(args, tostring(math.floor(tonumber(cid))))
+        end
+        live_send_in_progress = true
+        run_async(args, function(result, process_error)
+            live_send_in_progress = false
+            local payload = result and utils.parse_json(result.stdout or '') or nil
+            if type(payload) == 'table' then
+                local ok = payload.ok == true
+                if ok then
+                    if source_context and payload.cid and tonumber(payload.cid) then
+                        source_context.cid = tonumber(payload.cid)
+                    end
+                    inject_local_vod_danmaku(message, progress_sec, color, mode_num)
+                end
+                on_done(ok, ok and nil or tostring(payload.error or '视频弹幕发送失败'))
+            else
+                on_done(false, process_error or '视频弹幕发送失败')
+            end
+        end)
+        return
+    end
+
+    update_live_send_availability()
+    on_done(false, '当前不是 Bilibili 视频或直播')
+end
+
+local function send_live_danmaku(json)
+    local event = utils.parse_json(json or '')
+    local req_id = type(event) == 'table' and event.id or nil
+    local message = type(event) == 'table' and event.message or nil
+    local function reply(ok, err)
+        notify_uosc('live-danmaku-send-result', {id = req_id, ok = ok, error = err})
+    end
+    if type(req_id) ~= 'number' or type(message) ~= 'string' then return end
+    dispatch_danmaku_send({
+        request_id = req_id,
+        message = message,
+        color = type(event) == 'table' and event.color or 0xFFFFFF,
+        mode = type(event) == 'table' and event.mode or 1,
+    }, reply)
+end
+
+local function open_send_dialog()
+    if send_dialog_open then return end
+    local kind, a, b = current_source_kind()
+    if not kind or not a then
+        mp.osd_message('当前不是 Bilibili 视频或直播', 2)
+        return
+    end
+    if not utils.file_info(danmaku_input_script) then
+        mp.osd_message('弹幕输入组件不可用', 3)
+        return
+    end
+
+    local source_key = kind == 'live'
+        and ('room:' .. tostring(a))
+        or ('video:' .. tostring(a) .. ':p' .. tostring(b or 1))
+    if send_draft_source ~= source_key then
+        send_draft_text = ''
+        send_draft_source = source_key
+    end
+
+    local progress_sec = mp.get_property_number('time-pos', 0) or 0
+    local header = kind == 'live'
+        and ('直播弹幕 · 房间 ' .. tostring(a))
+        or ('视频弹幕 · ' .. format_mmss(progress_sec))
+    local wid = mp.get_property_number('window-id', 0) or 0
+
+    send_dialog_open = true
+    local args = {
+        'powershell.exe', '-NoProfile', '-NonInteractive', '-STA', '-WindowStyle', 'Hidden',
+        '-ExecutionPolicy', 'Bypass', '-File', danmaku_input_script,
+        '-Mode', kind,
+        '-HeaderB64', b64_encode(header),
+        '-DraftB64', b64_encode(send_draft_text),
+        '-Color', tostring(send_last_color),
+        '-DanmakuMode', tostring(send_last_mode),
+        '-OwnerHwnd', tostring(wid),
+    }
+    mp.command_native_async({
+        name = 'subprocess',
+        args = args,
+        capture_stdout = true,
+        capture_stderr = true,
+        playback_only = false,
+    }, function(success, result)
+        send_dialog_open = false
+        if not success or not result or result.status ~= 0 then return end
+        local raw = tostring(result.stdout or ''):gsub('%s+', '')
+        if raw == '' then return end
+        local decoded = utils.parse_json(b64_decode(raw))
+        if type(decoded) ~= 'table' then return end
+        local text = tostring(decoded.text or '')
+        if tonumber(decoded.color) then send_last_color = tonumber(decoded.color) end
+        if tonumber(decoded.mode) then send_last_mode = tonumber(decoded.mode) end
+
+        if decoded.submitted ~= true then
+            send_draft_text = text
+            send_draft_source = source_key
+            return
+        end
+        send_draft_text = ''
+        mp.osd_message('正在发送弹幕…', 2)
+        dispatch_danmaku_send({
+            message = text,
+            color = send_last_color,
+            mode = send_last_mode,
+            progress_sec = progress_sec,
+        }, function(ok, err)
+            if ok then
+                mp.osd_message(kind == 'video' and '视频弹幕已发送' or '直播弹幕已发送', 2)
+            else
+                send_draft_text = text
+                send_draft_source = source_key
+                mp.osd_message(tostring(err or '弹幕发送失败'), 3)
+            end
+        end)
+    end)
 end
 
 local function add_proxy_and_cookie(args, _style)
@@ -1752,19 +1979,21 @@ local function step_number(current, delta, lo, hi)
 end
 
 -- 构造一个带 "减少/增加" 按钮的可调参数菜单项。
--- 当前数值会直接拼进 title（如 "显示区域：100%"），避免与 +/− 按钮重叠而显示不出。
-local function param_menu_item(value, title)
+-- 保持深色行底色（不设 active = true 避免整行白底刺眼），直接点击行也可按步进调整。
+local function param_menu_item(value, icon, title, tooltip)
     return {
         title = title,
+        icon = icon,
         value = value,
-        active = true,
+        active = false,
         selectable = true,
         keep_open = true,
+        tooltip = tooltip,
         actions_place = 'inside',
         actions_always_visible = true,
         actions_text = true,
         actions = {
-            { name = 'dec', label = '-', tooltip = '减少' },
+            { name = 'dec', label = '−', tooltip = '减少' },
             { name = 'inc', label = '+', tooltip = '增加' },
         },
     }
@@ -1778,40 +2007,80 @@ local function menu_data()
         local state = live_state
         local status
         if not state then
-            status = '直播状态：已关闭'
+            status = '直播状态：未开启'
         elseif state.ready then
             status = string.format(
-                '直播状态：已连接 · 普通 %d/%d · 醒目 %d/%d',
+                '直播已连接 · 弹幕 %d/%d · 醒目 %d/%d',
                 state.received_normal or 0, state.rendered_normal or 0,
                 state.received_superchat or 0, state.rendered_superchat or 0
             )
         else
-            status = '直播状态：正在连接'
+            status = '直播弹幕：正在连接…'
             if state.last_error and state.last_error ~= '' then status = status .. ' · ' .. state.last_error end
         end
-        table.insert(items, {title = status, selectable = false, muted = true, align = 'center'})
+        table.insert(items, {title = status, selectable = false, muted = true, align = 'center', separator = true})
+    elseif is_video then
+        local status
+        if active and active.events then
+            status = string.format('视频弹幕：已加载 %d 条', #active.events)
+        elseif loading then
+            status = '视频弹幕：正在加载…'
+        else
+            status = '视频弹幕：未开启'
+        end
+        table.insert(items, {title = status, selectable = false, muted = true, align = 'center', separator = true})
     end
     table.insert(items, {
-        title = '普通弹幕', hint = enabled.normal and '开启' or '关闭', value = 'normal',
-        active = enabled.normal, selectable = is_video or is_live, keep_open = true,
-        tooltip = is_video and '点播弹幕' or (is_live and '直播普通弹幕' or '当前不是 Bilibili 视频或直播'),
+        title = '普通弹幕',
+        icon = enabled.normal and 'toggle_on' or 'toggle_off',
+        hint = enabled.normal and '已开启' or '已关闭',
+        value = 'normal',
+        active = enabled.normal,
+        selectable = is_video or is_live,
+        keep_open = true,
+        tooltip = is_video and '开关 B 站点播弹幕（快捷键 d）' or (is_live and '开关 B 站直播滚动弹幕（快捷键 d）' or '当前不是 Bilibili 视频或直播'),
     })
     if is_live then
         table.insert(items, {
-            title = '醒目留言', hint = enabled.superchat and '开启' or '关闭', value = 'superchat',
-            active = enabled.superchat, selectable = true, keep_open = true,
-            tooltip = '直播左侧醒目留言卡片',
+            title = '醒目留言',
+            icon = enabled.superchat and 'toggle_on' or 'toggle_off',
+            hint = enabled.superchat and '已开启' or '已关闭',
+            value = 'superchat',
+            active = enabled.superchat,
+            selectable = true,
+            keep_open = true,
+            tooltip = '开关直播左侧醒目留言（Super Chat）卡片',
+        })
+    end
+    if is_video or is_live then
+        table.insert(items, {
+            title = is_live and '发送直播弹幕' or '发送视频弹幕',
+            icon = 'send',
+            hint = '快捷键 b',
+            value = 'send',
+            selectable = true,
+            separator = true,
+            tooltip = '打开悬浮弹幕输入条（支持颜色与位置选择）',
         })
     end
 
-    table.insert(items, {title = '参数设置', selectable = false, muted = true, align = 'center'})
-    table.insert(items, param_menu_item('opacity', '不透明度：' .. render_opacity .. '%'))
-    table.insert(items, param_menu_item('font', '字号：' .. math.floor(font_scale * 100 + 0.5) .. '%'))
-    table.insert(items, param_menu_item('area', '显示区域：' .. render_area .. '%'))
+    table.insert(items, {title = '显示参数', selectable = false, muted = true, align = 'center'})
+    table.insert(items, param_menu_item('opacity', 'opacity', '不透明度 · ' .. render_opacity .. '%', '每次增减 5%，点击行可步进'))
+    table.insert(items, param_menu_item('font', 'format_size', '弹幕字号 · ' .. math.floor(font_scale * 100 + 0.5) .. '%', '每次增减 10%，快捷键 Shift+↑/↓'))
+    table.insert(items, param_menu_item('area', 'aspect_ratio', '显示区域 · ' .. render_area .. '%', '在 10% / 25% / 50% / 75% / 100% 间切换'))
+    table.insert(items, {
+        title = '恢复默认参数',
+        icon = 'restart_alt',
+        hint = '100%',
+        value = 'reset-params',
+        selectable = true,
+        keep_open = true,
+        tooltip = '将不透明度、字号与显示区域全部重置为 100%',
+    })
 
     return {
         type = 'bilibili-danmaku',
-        title = 'Bilibili 弹幕',
+        title = 'Bilibili 弹幕设置',
         search_style = 'disabled',
         keep_open = true,
         callback = {'bilibili_danmaku', 'menu-event'},
@@ -1857,8 +2126,9 @@ end
 local function menu_event(json)
     local event = utils.parse_json(json or '')
     if type(event) ~= 'table' or event.type ~= 'activate' then return end
-    if event.action == 'inc' or event.action == 'dec' then
-        local delta = (event.action == 'inc' and 1 or -1)
+    if event.action == 'inc' or event.action == 'dec'
+        or event.value == 'opacity' or event.value == 'area' or event.value == 'font' then
+        local delta = (event.action == 'dec') and -1 or 1
         if event.value == 'opacity' then
             render_opacity = step_number(render_opacity, delta * opacity_step, opacity_min, opacity_max)
             mp.osd_message(string.format('弹幕不透明度：%d%%', render_opacity), 1.2)
@@ -1874,6 +2144,22 @@ local function menu_event(json)
         render_live_overlay()
         render_vod_overlay()
         update_open_menu()
+        return
+    end
+    if event.value == 'reset-params' then
+        render_opacity = 100
+        render_area = 100
+        font_scale = 1.0
+        save_persisted()
+        render_live_overlay()
+        render_vod_overlay()
+        update_open_menu()
+        mp.osd_message('已恢复弹幕默认参数（100%）', 1.5)
+        return
+    end
+    if event.value == 'send' then
+        mp.commandv('script-message-to', 'uosc', 'close-menu', 'bilibili-danmaku')
+        open_send_dialog()
         return
     end
     if event.value == 'normal' then
@@ -2047,10 +2333,12 @@ end)
 
 mp.register_script_message('menu-event', menu_event)
 mp.register_script_message('send-live-danmaku', send_live_danmaku)
+mp.register_script_message('open-send-dialog', open_send_dialog)
 mp.register_script_message('live-refresh-start', capture_live_refresh_context)
 mp.register_script_message('live-refresh-loaded', restore_live_after_refresh)
 mp.register_script_message('live-refresh-failed', fail_live_refresh)
 mp.add_key_binding(nil, 'toggle', toggle)
 mp.add_key_binding(nil, 'menu', open_menu)
+mp.add_key_binding(nil, 'send-prompt', open_send_dialog)
 mp.add_key_binding(nil, 'font-scale-up', function() adjust_font_scale(font_scale_step) end)
 mp.add_key_binding(nil, 'font-scale-down', function() adjust_font_scale(-font_scale_step) end)

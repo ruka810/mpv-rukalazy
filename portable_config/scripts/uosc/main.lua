@@ -866,10 +866,14 @@ bind_command('ontop-mode', function() Elements:maybe('top_bar', 'open_ontop_menu
 bind_command('decide-pause-indicator', function() Elements:maybe('pause_indicator', 'decide') end)
 bind_command('send-live-danmaku', function()
 	if not mp.get_property_bool('user-data/bilibili_danmaku/live-send-available', false) then
-		mp.osd_message('当前不是 Bilibili 直播间', 2)
+		mp.osd_message('当前不是 Bilibili 视频或直播', 2)
 		return
 	end
-	Elements:maybe('time', 'toggle_danmaku')
+	if state.platform == 'windows' then
+		mp.commandv('script-message-to', 'bilibili_danmaku', 'open-send-dialog')
+	else
+		Elements:maybe('time', 'toggle_danmaku')
+	end
 end)
 bind_command('menu', function() toggle_menu_with_items() end)
 bind_command('menu-blurred', function() toggle_menu_with_items({mouse_nav = true}) end)

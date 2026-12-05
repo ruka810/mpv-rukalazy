@@ -8,8 +8,9 @@ local TopBar = class(Element)
 function TopBar:new() return Class.new(self) --[[@as TopBar]] end
 function TopBar:init()
 	Element.init(self, 'top_bar', {render_order = 4})
-	-- Keep the topmost choice in this mpv session only.
-	self.ontop_mode = 'never'
+	-- Keep the topmost choice in this mpv session only, respecting any startup ontop=yes.
+	self.ontop_mode = mp.get_property_bool('ontop', false) and 'always' or 'never'
+	self._applying_ontop = false
 	self.size = 0
 	self.alt_title_size = 0
 	self.chapter_size = 0
@@ -41,7 +42,12 @@ function TopBar:init()
 	self.buttons = options.top_bar_controls == 'left' and {close, max, min, ontop, self.clean_button} or {ontop, self.clean_button, min, max, close}
 
 	self:register_observers()
-	self:apply_ontop_mode()
+	self:observe_mp_property('ontop', 'bool', function(_, value)
+		if self._applying_ontop then return end
+		if self.ontop_mode ~= 'playing' then
+			self.ontop_mode = value and 'always' or 'never'
+		end
+	end)
 	self:decide_enabled()
 	self:update_dimensions()
 end
@@ -49,7 +55,9 @@ end
 function TopBar:apply_ontop_mode()
 	local is_playing = not state.is_idle and not state.pause
 	local ontop = self.ontop_mode == 'always' or (self.ontop_mode == 'playing' and is_playing)
+	self._applying_ontop = true
 	mp.set_property_bool('ontop', ontop)
+	self._applying_ontop = false
 	request_render()
 end
 
@@ -60,13 +68,20 @@ function TopBar:set_ontop_mode(mode)
 	self:apply_ontop_mode()
 end
 
--- 纯净模式：隐藏控制条/时间轴等 UI，只保留左上角标题提示；可正常键盘操作，
+-- 纯净模式：隐藏控制条/时间轴/音量条等 UI，只保留左上角标题提示；可正常键盘操作，
 -- 并通过右上角保留下来的纯净模式按钮再次点击退出。
 function TopBar:toggle_clean_mode()
 	self.clean_mode = not self.clean_mode
 	if state then state.clean_mode = self.clean_mode end
 	self.clean_button.icon = self.clean_mode and 'visibility' or 'visibility_off'
-	if self.clean_mode and Menu:is_open() then Menu:close() end
+	if self.clean_mode then
+		if Menu:is_open() then Menu:close() end
+		Elements:maybe('time', 'end_edit')
+		Elements:maybe('time', 'end_danmaku', {preserve_draft = true})
+		mp.osd_message('已进入纯净模式', 1.5)
+	else
+		mp.osd_message('已退出纯净模式', 1.5)
+	end
 	self:update_dimensions()
 	request_render()
 end
@@ -83,7 +98,7 @@ function TopBar:open_ontop_menu()
 		items = {
 			{title = '从不置顶', icon = 'block', value = 'never', active = self.ontop_mode == 'never'},
 			{title = '置顶：总是', icon = 'move_up', value = 'always', active = self.ontop_mode == 'always'},
-			{title = '置顶时：播放时', icon = 'play_arrow', value = 'playing', active = self.ontop_mode == 'playing'},
+			{title = '置顶：播放时', icon = 'play_arrow', value = 'playing', active = self.ontop_mode == 'playing'},
 		},
 	}, function(event)
 		if event.type == 'activate' then

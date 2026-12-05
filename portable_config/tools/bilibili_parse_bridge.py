@@ -135,20 +135,29 @@ def _spawn_mpv(video: str, audio: str, title: str, ua: str, cid: int | None) -> 
     args.append(video)
     if audio:
         args.append(f"--audio-file={audio}")
+    # 已是解析好的音视频直链，直接交由 FFmpeg 播放，避免 ytdl_hook 误拦截或走代理。
+    args.append("--ytdl=no")
+    args.append("--http-proxy=")
     args.append(f"--user-agent={ua or DEFAULT_UA}")
     args.append("--referrer=https://www.bilibili.com")
     args.append(f"--title={_sanitize_title(title)}")
     args.append("--force-window=yes")
     args.append("--keep-open=yes")
     if cid and cid > 0:
-        # 直链本身不是 bilibili 网页 URL, 弹幕脚本无法反解 cid; 通过 script-opts
-        # 预注入 cid, 让 bilibili_danmaku 直接走 comment.bilibili.com/{cid}.xml。
+        # 直链本身不是 bilibili 网页 URL, 弹幕脚本无法反解 cid; 通过 script-opts-append
+        # 预注入 cid（使用 -append 避免覆盖 script-opts.conf 中的其他脚本配置）。
         # 注意: mpv read_options 用原样键名匹配, 键必须用下划线 preload_cid。
-        args.append(f"--script-opts=bilibili_danmaku-preload_cid={cid}")
+        args.append(f"--script-opts-append=bilibili_danmaku-preload_cid={cid}")
+
+    # 清除可能从父进程继承的代理环境变量，确保 B 站直链不依赖 Clash 即可播放。
+    env = {
+        k: v for k, v in os.environ.items()
+        if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")
+    }
 
     # 新开窗口, 独立于桥进程; mpv-lazy 的 portable_config 由可执行文件位置决定,
     # 这里再显式指定 cwd 到项目根以保证便携配置与 python.exe 的解析行为一致。
-    proc = subprocess.Popen(args, cwd=str(PROJECT_ROOT))
+    proc = subprocess.Popen(args, cwd=str(PROJECT_ROOT), env=env)
     with _spawned_mpvs_lock:
         global _ever_spawned
         _ever_spawned = True

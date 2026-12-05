@@ -44,9 +44,17 @@
     function videoHref() { return hrefOf('#video_url'); }
     function audioHref() { return hrefOf('#video_url_2'); }
 
-    // 从页面初始状态提取当前视频的 cid（弹幕接口 comment.bilibili.com/{cid}.xml 用）。
-    // 普通视频/番剧在 __INITIAL_STATE__.videoData.pages[p-1].cid，部分番剧页在 epInfo.cid。
+    // 优先从当前解析出的直链 URL 提取 cid（SPA 切换分P/合集后仍是最新的），
+    // 再回退到页面初始状态 __INITIAL_STATE__。
     function extractCid() {
+        var href = videoHref();
+        if (href && href !== '#') {
+            try {
+                var pathname = new URL(href, location.href).pathname;
+                var m = pathname.match(/\/(\d{6,})(?:-\d+(?:-\d+)?)?\.(?:m4s|mp4|flv)$/i);
+                if (m && m[1]) return Number(m[1]);
+            } catch (_) { }
+        }
         var s = window.__INITIAL_STATE__;
         if (!s) return null;
         var vd = s.videoData;
@@ -71,12 +79,25 @@
         });
     }
 
+    function launchScheme(url) {
+        try {
+            var a = document.createElement('a');
+            a.href = url;
+            a.style.display = 'none';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+        } catch (_) {
+            location.href = url;
+        }
+    }
+
     // 浏览器无法静默启动本地进程; 通过自定义协议 bilibili-mpv:// 让 Windows 拉起桥。
     // 首次使用 Chrome 会弹"打开应用?"确认框, 勾选"始终允许"后即静默。
     function startBridgeThen(cb) {
         bridgeUp(function (up) {
             if (up) { cb(); return; }
-            window.open(SCHEME, '_blank');
+            launchScheme(SCHEME);
             var deadline = Date.now() + 5000;
             (function poll() {
                 bridgeUp(function (ok) {
@@ -129,7 +150,8 @@
     }
 
     function applyState(btn) {
-        var ok = videoHref() !== '#';
+        var href = videoHref();
+        var ok = href !== '#' && href !== '';
         btn.disabled = !ok;
         btn.style.opacity = ok ? '1' : '0.45';
         btn.title = ok ? '将当前解析出的直链投递给本地 mpv' : '尚未解析，先点「请求地址」';

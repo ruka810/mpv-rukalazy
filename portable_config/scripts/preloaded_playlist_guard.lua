@@ -15,8 +15,11 @@ end
 -- actual video tracks.  A live room must resolve to one selected stream; the
 -- quality picker reloads the same page with the desired format selector.
 local function is_bilibili_live(path)
-    return type(path) == 'string'
-        and path:match('^https?://live%.bilibili%.com/%d+') ~= nil
+    return type(path) == 'string' and (
+        path:match('^https?://live%.bilibili%.com/%d+') ~= nil
+        or path:match('^https?://live%.bilibili%.com/blanc/%d+') ~= nil
+        or path:match('^https?://live%.bilibili%.com/h5/%d+') ~= nil
+    )
 end
 
 local function restore_playlist_options()

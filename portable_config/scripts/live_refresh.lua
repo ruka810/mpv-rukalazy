@@ -286,7 +286,13 @@ local function refresh_media()
 
     mp.osd_message('正在刷新媒体', 2)
     pcall(mp.commandv, 'script-message-to', 'bilibili_danmaku', 'live-refresh-start')
-    local ok = pcall(mp.commandv, 'playlist-play-index', 'current')
+    local web_url = mp.get_property('user-data/web_source/url') or ''
+    local ok
+    if web_url ~= '' and web_url ~= path then
+        ok = pcall(mp.commandv, 'loadfile', web_url, 'replace')
+    else
+        ok = pcall(mp.commandv, 'playlist-play-index', 'current')
+    end
     if not ok then
         clear_refresh('媒体刷新失败', false)
         return
@@ -301,6 +307,7 @@ end
 
 mp.register_event('start-file', function()
     media_ready = false
+    cancel_live_seek_timers()
     if refreshing then reload_started = true end
 end)
 
@@ -315,6 +322,10 @@ end)
 
 mp.register_event('end-file', function()
     media_ready = false
+    cancel_live_seek_timers()
+    if refreshing and reload_started then
+        clear_refresh('媒体刷新失败', false)
+    end
 end)
 
 mp.add_key_binding(nil, 'sync', sync_live)

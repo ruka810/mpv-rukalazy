@@ -7,6 +7,48 @@ local MENU_TYPE = 'live-playlist'
 local NOTE_MENU_TYPE = 'live-playlist-note'
 local FAVORITES_PATH = mp.command_native({'expand-path', '~~/live-favorites.json'})
 local COOKIE_BRIDGE = mp.command_native({'expand-path', '~~/tools/chrome_cookie_bridge/publish_v13/mpv-cookie-bridge.exe'})
+local NATIVE_INPUT_SCRIPT = mp.command_native({'expand-path', '~~/tools/uosc_text_input.ps1'})
+
+local BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+local function base64_encode(value)
+    value = tostring(value or '')
+    return ((value:gsub('.', function(char)
+        local byte, bits = char:byte(), ''
+        for bit = 8, 1, -1 do
+            bits = bits .. (byte % 2 ^ bit - byte % 2 ^ (bit - 1) > 0 and '1' or '0')
+        end
+        return bits
+    end) .. '0000'):gsub('%d%d%d?%d?%d?%d?', function(bits)
+        if #bits < 6 then return '' end
+        local encoded = 0
+        for index = 1, 6 do
+            if bits:sub(index, index) == '1' then encoded = encoded + 2 ^ (6 - index) end
+        end
+        return BASE64_CHARS:sub(encoded + 1, encoded + 1)
+    end) .. ({'', '==', '='})[#value % 3 + 1])
+end
+
+local function base64_decode(data)
+    data = tostring(data or ''):gsub('[^' .. BASE64_CHARS .. '=]', '')
+    return (data:gsub('.', function(char)
+        if char == '=' then return '' end
+        local idx = BASE64_CHARS:find(char, 1, true)
+        if not idx then return '' end
+        local val, bits = idx - 1, ''
+        for bit = 6, 1, -1 do
+            bits = bits .. (val % 2 ^ bit - val % 2 ^ (bit - 1) > 0 and '1' or '0')
+        end
+        return bits
+    end):gsub('%d%d%d?%d?%d?%d?%d?%d?', function(bits)
+        if #bits ~= 8 then return '' end
+        local byte = 0
+        for index = 1, 8 do
+            if bits:sub(index, index) == '1' then byte = byte + 2 ^ (8 - index) end
+        end
+        return string.char(byte)
+    end))
+end
 
 local active_tab = 'playlist'
 local active_web_key = nil
@@ -332,7 +374,7 @@ local function playlist_items()
             actions_always_visible = true,
             actions_place = 'inside',
             actions = {
-                {name = 'remove', icon = 'delete'},
+                {name = 'remove', icon = 'delete', tooltip = '从播放列表移除'},
             },
         }
         if source then
@@ -340,7 +382,7 @@ local function playlist_items()
                 name = 'favorite',
                 icon = saved and saved.favorite and 'star' or 'star_border',
                 active = saved and saved.favorite or false,
-                tooltip = saved and saved.favorite and '取消收藏' or '收藏',
+                tooltip = saved and saved.favorite and '取消收藏' or '加入收藏夹',
             })
         end
         items[#items + 1] = row
@@ -356,9 +398,10 @@ local function favorite_items()
     for _, item in ipairs(session_items) do
         if item.favorite then
             local note = trim(item.note)
+            local shown_title = display_title(item)
             items[#items + 1] = {
-                title = display_title(item),
-                full_title = item.url,
+                title = shown_title,
+                full_title = shown_title,
                 hint = note ~= '' and note or item.url,
                 active = active_web_key == item.key or (favorite_navigation.active and favorite_navigation.current_key == item.key),
                 keep_open = true,
@@ -366,8 +409,8 @@ local function favorite_items()
                 actions_place = 'inside',
                 value = item.key,
                 actions = {
-                    {name = 'note', icon = 'edit_note', tooltip = note ~= '' and note or nil},
-                    {name = 'favorite', icon = item.favorite and 'star' or 'star_border', active = item.favorite},
+                    {name = 'note', icon = 'edit_note', tooltip = note ~= '' and ('备注：' .. note .. '（点击编辑）') or '添加备注'},
+                    {name = 'favorite', icon = item.favorite and 'star' or 'star_border', active = item.favorite, tooltip = '取消收藏'},
                 },
             }
         end
@@ -404,12 +447,36 @@ local function show_menu(anchor_cursor)
     mp.commandv('script-message-to', 'uosc', message, utils.format_json(build_menu_data()))
 end
 
+local function url_matches_proxy_domains(url)
+    if not is_text(url) then return false end
+    local host = url:match('^%a[%w+.-]*://([^/:?#]+)')
+    if not host then return false end
+    host = host:gsub('^.-@', ''):lower()
+    local domains = mp.get_property_native('user-data/proxy_router/domains')
+    if not is_text(domains) then domains = 'youtube.com,youtu.be,twitch.tv,twitter.com,x.com' end
+    for entry in domains:gmatch('[^,;]+') do
+        local domain = entry:gsub('^%s+', ''):gsub('%s+$', ''):lower():gsub('^%.+', '')
+        if domain ~= '' and (host == domain or host:sub(-(#domain + 1)) == ('.' .. domain)) then
+            return true
+        end
+    end
+    return false
+end
+
 local function title_probe_args(item)
     local args = {COOKIE_BRIDGE, '--no-warnings', '--no-playlist', '--dump-single-json'}
-    local raw_options = mp.get_property_native('ytdl-raw-options')
-    if type(raw_options) == 'table' and is_text(raw_options.proxy) then
-        table.insert(args, '--proxy')
-        table.insert(args, raw_options.proxy)
+    if url_matches_proxy_domains(item.url) then
+        local proxy = mp.get_property_native('user-data/proxy_router/proxy')
+        if not is_text(proxy) then
+            local raw_options = mp.get_property_native('ytdl-raw-options')
+            if type(raw_options) == 'table' and is_text(raw_options.proxy) then
+                proxy = raw_options.proxy
+            end
+        end
+        if is_text(proxy) then
+            table.insert(args, '--proxy')
+            table.insert(args, proxy)
+        end
     end
     table.insert(args, '--')
     table.insert(args, item.url)
@@ -652,8 +719,44 @@ local function move_playlist_item(from_index, to_index)
     mp.commandv('playlist-move', tostring(from_index - 1), tostring(to_index - (to_index > from_index and 0 or 1)))
 end
 
+local update_note
+
 local function open_note_editor(item)
     note_edit_key = item.key
+    if mp.get_property_native('platform') == 'windows' and utils.file_info(NATIVE_INPUT_SCRIPT) then
+        -- 关闭 uosc 菜单后使用原生深色输入框，让中文输入法候选框准确跟随光标位置。
+        mp.commandv('script-message-to', 'uosc', 'close-menu', MENU_TYPE)
+        local wid = tostring(mp.get_property_native('window-id') or 0)
+        mp.command_native_async({
+            name = 'subprocess',
+            playback_only = false,
+            capture_stdout = true,
+            capture_stderr = true,
+            args = {
+                'powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+                '-STA', '-ExecutionPolicy', 'Bypass', '-File', NATIVE_INPUT_SCRIPT,
+                '-TitleB64', base64_encode('编辑收藏备注'),
+                '-SubtitleB64', base64_encode(display_title(item)),
+                '-InitialB64', base64_encode(item.note or ''),
+                '-HintB64', base64_encode('Enter 保存 · 清空可删除 · Esc 取消'),
+                '-OwnerHwnd', wid,
+            },
+        }, function(success, result)
+            if success and result and result.status == 0 and type(result.stdout) == 'string' then
+                local encoded = result.stdout:match('^OK:([A-Za-z0-9+/=]+)')
+                if encoded ~= nil then
+                    update_note(base64_decode(encoded))
+                    return
+                end
+            end
+            note_edit_key = nil
+            mp.add_timeout(0.02, function()
+                active_tab = 'favorites'
+                show_menu(false)
+            end)
+        end)
+        return
+    end
     local data = {
         type = NOTE_MENU_TYPE,
         title = '收藏备注',
@@ -661,6 +764,7 @@ local function open_note_editor(item)
         items = {
             {title = '按 Enter 保存，清空内容即可删除备注', value = 'hint', selectable = false, muted = true, align = 'center'},
         },
+        search_icon = 'edit_note',
         search_style = 'palette',
         search_debounce = 'submit',
         search_suggestion = item.note or '',
@@ -670,7 +774,7 @@ local function open_note_editor(item)
     mp.commandv('script-message-to', 'uosc', 'open-menu', utils.format_json(data))
 end
 
-local function update_note(query)
+update_note = function(query)
     local item = get_item(note_edit_key)
     note_edit_key = nil
     if not item then return end

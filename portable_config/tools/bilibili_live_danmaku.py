@@ -39,11 +39,26 @@ MIXIN_KEY_ENC_TAB = [
     37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
     22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
 ]
+_OUTPUT_STREAMS: dict[str, object] = {}
+
+
 def emit(output: str, payload: dict) -> None:
-    os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
-    with open(output, "a", encoding="utf-8", newline="\n") as stream:
-        stream.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
-        stream.flush()
+    stream = _OUTPUT_STREAMS.get(output)
+    if stream is None or getattr(stream, "closed", True):
+        os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
+        stream = open(output, "a", encoding="utf-8", newline="\n")
+        _OUTPUT_STREAMS[output] = stream
+    stream.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+    stream.flush()
+
+
+def close_output_streams() -> None:
+    for stream in list(_OUTPUT_STREAMS.values()):
+        try:
+            stream.close()
+        except Exception:
+            pass
+    _OUTPUT_STREAMS.clear()
 
 
 def stopped(path: str) -> bool:
@@ -133,7 +148,10 @@ def wbi_signed_url(opener: urllib.request.OpenerDirector, room_id: int) -> str:
     images = ((nav.get("data") or {}).get("wbi_img") or {})
     img = os.path.basename(urllib.parse.urlparse(images.get("img_url", "")).path).split(".", 1)[0]
     sub = os.path.basename(urllib.parse.urlparse(images.get("sub_url", "")).path).split(".", 1)[0]
-    mixin = "".join((img + sub)[index] for index in MIXIN_KEY_ENC_TAB)[:32]
+    raw_key = img + sub
+    if len(raw_key) < max(MIXIN_KEY_ENC_TAB) + 1:
+        raise RuntimeError("Bilibili WBI 签名密钥无效或缺失")
+    mixin = "".join(raw_key[index] for index in MIXIN_KEY_ENC_TAB)[:32]
     params = {"id": str(room_id), "type": "0", "wts": str(int(time.time()))}
     query = urllib.parse.urlencode(sorted(params.items()))
     query = re.sub(r"[!'()*]", "", query)
@@ -183,7 +201,46 @@ def cookie_identity(jar: http.cookiejar.CookieJar) -> tuple[int, str]:
     return uid, buvid
 
 
-def recv_exact(sock: socket.socket, count: int) -> bytes:
+class BufferedWebSocket:
+    """Thin wrapper over SSLSocket preserving post-handshake bytes and TLS pending reads."""
+
+    def __init__(self, sock: ssl.SSLSocket, initial: bytes = b"") -> None:
+        self._sock = sock
+        self._buf = bytearray(initial)
+
+    def fileno(self) -> int:
+        return self._sock.fileno()
+
+    def has_buffered(self) -> bool:
+        return bool(self._buf) or self._sock.pending() > 0
+
+    def sendall(self, data: bytes) -> None:
+        self._sock.sendall(data)
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def recv_exact(self, count: int) -> bytes:
+        if count <= 0:
+            return b""
+        chunks = []
+        if self._buf:
+            take = min(count, len(self._buf))
+            chunks.append(bytes(self._buf[:take]))
+            del self._buf[:take]
+            count -= take
+        while count > 0:
+            part = self._sock.recv(count)
+            if not part:
+                raise ConnectionError("websocket closed")
+            chunks.append(part)
+            count -= len(part)
+        return b"".join(chunks)
+
+
+def recv_exact(sock, count: int) -> bytes:
+    if isinstance(sock, BufferedWebSocket):
+        return sock.recv_exact(count)
     chunks = []
     remaining = count
     while remaining:
@@ -208,8 +265,9 @@ def websocket_frame(opcode: int, payload: bytes) -> bytes:
     return head + mask + body
 
 
-def websocket_read(sock: socket.socket) -> tuple[int, bytes]:
+def _websocket_read_frame(sock) -> tuple[bool, int, bytes]:
     first, second = struct.unpack("!BB", recv_exact(sock, 2))
+    fin = bool(first & 0x80)
     opcode = first & 0x0F
     length = second & 0x7F
     if length == 126:
@@ -222,10 +280,32 @@ def websocket_read(sock: socket.socket) -> tuple[int, bytes]:
         payload = bytes(payload[index] ^ mask[index % 4] for index in range(length))
     else:
         payload = recv_exact(sock, length)
-    return opcode, payload
+    return fin, opcode, payload
 
 
-def connect_websocket(host: str, port: int, proxy: str) -> ssl.SSLSocket:
+def websocket_read(sock) -> tuple[int, bytes]:
+    fin, opcode, payload = _websocket_read_frame(sock)
+    if fin or opcode >= 8:
+        return opcode, payload
+    fragments = [payload]
+    while not fin:
+        fin, next_opcode, part = _websocket_read_frame(sock)
+        if next_opcode == 8:
+            return 8, part
+        if next_opcode == 9:
+            sock.sendall(websocket_frame(10, part))
+            fin = False
+            continue
+        if next_opcode == 10:
+            fin = False
+            continue
+        if next_opcode != 0:
+            raise ConnectionError(f"unexpected fragmented websocket opcode: {next_opcode}")
+        fragments.append(part)
+    return opcode, b"".join(fragments)
+
+
+def connect_websocket(host: str, port: int, proxy: str) -> BufferedWebSocket:
     target_host, target_port = host, int(port)
     proxy_url = urllib.parse.urlparse(proxy) if proxy else None
     if proxy_url and proxy_url.hostname:
@@ -238,7 +318,10 @@ def connect_websocket(host: str, port: int, proxy: str) -> ssl.SSLSocket:
         sock.sendall(connect)
         response = b""
         while b"\r\n\r\n" not in response:
-            response += sock.recv(4096)
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("代理在 CONNECT 握手期间断开连接")
+            response += chunk
             if len(response) > 65536:
                 raise ConnectionError("代理 CONNECT 响应过长")
         if not response.startswith(b"HTTP/1.1 200") and not response.startswith(b"HTTP/1.0 200"):
@@ -258,13 +341,17 @@ def connect_websocket(host: str, port: int, proxy: str) -> ssl.SSLSocket:
     secure.sendall(handshake)
     response = b""
     while b"\r\n\r\n" not in response:
-        response += secure.recv(4096)
+        chunk = secure.recv(4096)
+        if not chunk:
+            raise ConnectionError("WebSocket 握手期间连接被关闭")
+        response += chunk
         if len(response) > 65536:
             raise ConnectionError("WebSocket 握手响应过长")
-    if b" 101 " not in response.split(b"\r\n", 1)[0]:
+    head, leftover = response.split(b"\r\n\r\n", 1)
+    if b" 101 " not in head.split(b"\r\n", 1)[0]:
         raise ConnectionError("Bilibili 直播弹幕 WebSocket 握手失败")
     secure.settimeout(1.0)
-    return secure
+    return BufferedWebSocket(secure, leftover)
 
 
 def bilibili_packet(operation: int, body: bytes, version: int = 1) -> bytes:
@@ -383,9 +470,10 @@ def authenticate(sock: ssl.SSLSocket, room_id: int, token: str, jar: http.cookie
 
     deadline = time.monotonic() + 12
     while time.monotonic() < deadline:
-        readable, _, _ = select.select([sock], [], [], 1.0)
-        if not readable:
-            continue
+        if not (isinstance(sock, BufferedWebSocket) and sock.has_buffered()):
+            readable, _, _ = select.select([sock], [], [], 1.0)
+            if not readable:
+                continue
         opcode, payload = websocket_read(sock)
         if opcode == 8:
             raise ConnectionError("Bilibili 直播弹幕认证连接已关闭")
@@ -437,9 +525,10 @@ def receive(room_id: int, output: str, stop_file: str, proxy: str, jar: http.coo
                 websocket_send(sock, 2, b"[object Object]")
                 last_heartbeat = time.monotonic()
             try:
-                readable, _, _ = select.select([sock], [], [], 1.0)
-                if not readable:
-                    continue
+                if not (isinstance(sock, BufferedWebSocket) and sock.has_buffered()):
+                    readable, _, _ = select.select([sock], [], [], 1.0)
+                    if not readable:
+                        continue
                 opcode, payload = websocket_read(sock)
             except socket.timeout:
                 continue
@@ -485,6 +574,7 @@ def main() -> int:
                 emit(args.output, {"type": "error", "message": str(error)})
                 time.sleep(5)
     finally:
+        close_output_streams()
         try:
             os.remove(args.stop)
         except OSError:

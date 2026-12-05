@@ -1,8 +1,22 @@
 local msg = require 'mp.msg'
 local utils = require 'mp.utils'
 
+math.randomseed(os.time() + math.floor(mp.get_time() * 1000000))
+
 local save_dialog = mp.command_native({'expand-path', '~~/tools/select_save_path.ps1'})
 local ffmpeg = 'ffmpeg'
+local active_temp_files = {}
+
+local function track_temp_file(path)
+    if path and path ~= '' then active_temp_files[path] = true end
+end
+
+local function remove_temp_file(path)
+    if path and path ~= '' then
+        os.remove(path)
+        active_temp_files[path] = nil
+    end
+end
 
 -- 定位便携根目录下的 VSPipe.exe（脚本在 portable_config/scripts 内，向上找含 VSPipe.exe 的目录）
 local function locate_vspipe()
@@ -114,7 +128,7 @@ end
 
 local function cleanup_render(plan)
     if type(plan) == 'table' and plan.shader_file then
-        os.remove(plan.shader_file)
+        remove_temp_file(plan.shader_file)
         plan.shader_file = nil
     end
 end
@@ -170,6 +184,7 @@ local function build_render_chain(scale)
         plan.shader_file = dir .. '/capture_shader_' .. os.time() .. '_' .. math.random(10000, 99999) .. '.tmp'
         local file, err = io.open(plan.shader_file, 'wb')
         if not file then return nil, 'Cannot create shader bundle: ' .. tostring(err) end
+        track_temp_file(plan.shader_file)
         -- One renderer preserves hook ordering and shared intermediate sizes.
         file:write(table.concat(shader_sources, '\n\n'))
         file:close()
@@ -278,13 +293,14 @@ local function screenshot_window()
 end
 
 local function screenshot_rendered()
+    if rendered_busy then show('正在执行导出或渲染任务，请稍候', 3); return end
     local path = mp.get_property('path')
     local time = mp.get_property_number('time-pos')
     if not is_local_path(path) or not time then
         show('渲染截图仅支持本地视频', 3)
         return
     end
-    local chain, render_error = build_render_chain(nil)
+    local chain, render_error = build_render_chain(detect_upscale_shader())
     if not chain then
         show(render_error or '当前未启用 vf 滤镜或着色器，无法渲染截图', 3)
         return
@@ -294,16 +310,20 @@ local function screenshot_rendered()
         show('补帧画面请使用原始截图或窗口截图；离线渲染请使用 Ctrl+Shift+I/O', 4)
         return
     end
+    rendered_busy = true
     with_paused_video(function(resume)
+        local function done()
+            cleanup_render(chain)
+            rendered_busy = false
+            resume()
+        end
         choose_path('image', nil, function(output)
             if not output then
-                cleanup_render(chain)
-                resume()
+                done()
                 return
             end
             if not image_extensions[file_extension(output)] then
-                cleanup_render(chain)
-                resume()
+                done()
                 show('截图格式仅支持 PNG、JPEG 或 WebP', 3)
                 return
             end
@@ -315,8 +335,7 @@ local function screenshot_rendered()
             mp.command_native_async({
                 name = 'subprocess', args = args, capture_stderr = true, playback_only = false,
             }, function(success, result)
-                cleanup_render(chain)
-                resume()
+                done()
                 if success and result and result.status == 0 then
                     show('已保存渲染截图：' .. output, 3)
                 else
@@ -466,7 +485,7 @@ local function export_clip_vs(source, start_time, duration, output, container, e
     local job_path = mp.command_native({'expand-path', '~~/tools'})
         .. '/capture_vs_' .. os.time() .. '_' .. math.random(10000, 99999) .. '.tmp'
     local function fallback_to_ffmpeg(reason)
-        os.remove(job_path)
+        remove_temp_file(job_path)
         local clean = trim(reason)
         local detail = clean ~= '' and ('（' .. clean .. '）') or ''
         local start_msg = filter_chain(vf_chain)
@@ -478,7 +497,7 @@ local function export_clip_vs(source, start_time, duration, output, container, e
         })
     end
     local function complete(success, result, audio_reencoded)
-        os.remove(job_path)
+        remove_temp_file(job_path)
         resume()
         if success and result and result.status == 0 then
             if clear_state then clear_state() end
@@ -508,6 +527,7 @@ local function export_clip_vs(source, start_time, duration, output, container, e
         }
         local file, err = io.open(job_path, 'wb')
         if not file then complete(false, {stderr = err}); return end
+        track_temp_file(job_path)
         file:write(utils.format_json(job))
         file:close()
         mp.command_native_async({
@@ -531,16 +551,18 @@ local function export_clip_vs(source, start_time, duration, output, container, e
 end
 
 local function build_export_args(source, start_time, duration, output, container, embedded, external, incompatible, copy_audio, vf_chain)
+    -- 使用输入端精确寻址（-ss 位于每个 -i 之前），避免长视频从 00:00:00 全程软解；
+    -- 输出端配合 -ss 0 丢弃 -c:a copy 带来的负时间戳预卷，保证 MP4/MKV 的内嵌与外挂字幕毫秒级同步。
+    local ss_str = string.format('%.6f', start_time)
     local args = {
         ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
-        '-i', source,
+        '-ss', ss_str, '-i', source,
     }
 
     local external_inputs = {}
     for _, record in ipairs(external) do
         if not is_incompatible(record, incompatible) then
-            table.insert(args, '-i')
-            table.insert(args, record.path)
+            append(args, {'-ss', ss_str, '-i', record.path})
             record.input_index = #external_inputs + 1
             table.insert(external_inputs, record)
         end
@@ -550,7 +572,7 @@ local function build_export_args(source, start_time, duration, output, container
         append(args, {'-vf', filter_chain(vf_chain)})
     end
 
-    append(args, {'-ss', string.format('%.6f', start_time), '-t', string.format('%.6f', duration), '-map', '0:v:0', '-map', '0:a?'})
+    append(args, {'-ss', '0', '-t', string.format('%.6f', duration), '-map', '0:v:0', '-map', '0:a?'})
     local output_subtitle_index = 0
     for _, record in ipairs(embedded) do
         if not is_incompatible(record, incompatible) then
@@ -571,7 +593,7 @@ local function build_export_args(source, start_time, duration, output, container
             '-c:a', 'libopus', '-b:a', '128k', '-c:s', 'webvtt',
         })
     else
-        append(args, {'-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18'})
+        append(args, {'-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p'})
         if copy_audio then
             append(args, {'-c:a', 'copy'})
         else
@@ -582,6 +604,13 @@ local function build_export_args(source, start_time, duration, output, container
 
     append(args, {'-map_metadata', '0', '-map_chapters', '-1', output})
     return args
+end
+
+local function is_container_audio_incompat(stderr)
+    local text = tostring(stderr or ''):lower()
+    return text:find('not currently supported in container', 1, true) ~= nil
+        or text:find('could not find tag for codec', 1, true) ~= nil
+        or text:find('track 1: codec frame size is not set', 1, true) ~= nil
 end
 
 export_clip = function(source, start_time, duration, output, container, embedded, external, incompatible, resume, vf_chain, clear_state, notice)
@@ -607,7 +636,8 @@ export_clip = function(source, start_time, duration, output, container, embedded
         }, function(success, result)
             if success and result and result.status == 0 then
                 complete(true, result, not copy_audio)
-            elseif copy_audio and (container == 'mp4' or container == 'mov') then
+            elseif copy_audio and (container == 'mp4' or container == 'mov')
+                and result and is_container_audio_incompat(result.stderr) then
                 show('正在转换不兼容的音频…', 3)
                 run(false)
             else
@@ -647,10 +677,10 @@ local function finish_clip_core(start_time, path, vf_chain, clear_state, exporte
 
     local duration = time - start_time
     with_paused_video(function(restore_pause)
-        if type(vf_chain) == 'table' then rendered_busy = true end
+        rendered_busy = true
         local function resume()
             cleanup_render(vf_chain)
-            if type(vf_chain) == 'table' then rendered_busy = false end
+            rendered_busy = false
             restore_pause()
         end
         choose_path('video', nil, function(output)
@@ -703,6 +733,7 @@ local function finish_clip_core(start_time, path, vf_chain, clear_state, exporte
 end
 
 local function finish_clip()
+    if rendered_busy then show('正在导出，请等待当前任务完成', 3); return end
     local path = mp.get_property('path')
     if not clip_start or clip_source ~= path then
         show('请先按 I 设置截取起点', 3)
@@ -780,6 +811,13 @@ mp.register_event('file-loaded', function()
     if shader_clip_source and shader_clip_source ~= mp.get_property('path') then
         shader_clip_start, shader_clip_source = nil, nil
     end
+end)
+
+mp.register_event('shutdown', function()
+    for path in pairs(active_temp_files) do
+        os.remove(path)
+    end
+    active_temp_files = {}
 end)
 
 mp.add_key_binding(nil, 'capture-screenshot-original', screenshot_original)

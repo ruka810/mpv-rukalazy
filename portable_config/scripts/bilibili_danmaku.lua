@@ -84,20 +84,29 @@ local function home_dir()
     return os.getenv('APPDATA') or os.getenv('HOME') or os.getenv('USERPROFILE') or nil
 end
 
-local persist_path
-do
-    local d = mp.get_script_directory()
-    if d and d ~= '' then
-        persist_path = d .. '/bilibili_danmaku_state.conf'
-    else
-        local base = home_dir()
-        if base then persist_path = base .. '/bilibili_danmaku_state.conf' end
-    end
-end
+local persist_path = mp.command_native({ 'expand-path', '~~/bilibili_danmaku_state.conf' })
+local legacy_persist_paths = (function()
+    local list = { mp.command_native({ 'expand-path', '~~/scripts/bilibili_danmaku_state.conf' }) }
+    local base = home_dir()
+    if base then list[#list + 1] = base .. '/bilibili_danmaku_state.conf' end
+    return list
+end)()
 
 local function load_persisted()
-    if not persist_path then return end
-    local f = io.open(persist_path, 'r')
+    local path = persist_path
+    local migrated_from = nil
+    local f = path and io.open(path, 'r') or nil
+    if not f then
+        for _, legacy in ipairs(legacy_persist_paths) do
+            if legacy and legacy ~= persist_path then
+                f = io.open(legacy, 'r')
+                if f then
+                    migrated_from = legacy
+                    break
+                end
+            end
+        end
+    end
     if not f then return end
     for line in f:lines() do
         local k, v = line:match('^%s*([%w_]+)%s*=%s*([%d%.]+)')
@@ -115,6 +124,16 @@ local function load_persisted()
         end
     end
     f:close()
+    if migrated_from and persist_path then
+        local out = io.open(persist_path, 'w')
+        if out then
+            out:write(string.format('opacity=%d\narea=%d\nfont=%.2f\n', render_opacity, render_area, font_scale))
+            out:close()
+            if migrated_from == legacy_persist_paths[1] then
+                os.remove(migrated_from)
+            end
+        end
+    end
 end
 
 local function save_persisted()
@@ -793,8 +812,9 @@ local function render_vod_overlay()
             end
 
             -- 仅渲染位于显示区域（窗口上方 area_frac 高度）内的弹幕。
-            -- 显示区域是绝对比例：100% = 整个窗口高度，不随当前值再缩放。
-            if alignment and y < area_stage_limit then
+            -- 底部弹幕(\an2)的 y 为底边坐标，需使用 y <= area_stage_limit 避免第 0 行在 100% 区域被裁掉。
+            local in_area = (mode == 'bottom') and (y <= area_stage_limit) or (y < area_stage_limit)
+            if alignment and in_area then
                 local color = color_to_ass(event.color)
                 -- 字号随窗口高度（scale_y）缩放，只受"字号"菜单控制，
                 -- 绝不随显示区域缩放。
@@ -824,14 +844,21 @@ local function live_has_visible_items()
     return live_state and (#(live_state.normal or {}) > 0 or #(live_state.cards or {}) > 0)
 end
 
+local last_live_render_active = nil
+
 local function update_live_render_status()
     local state = live_state
     local now = mp.get_time()
     if not state or not live_has_visible_items() then
-        mp.set_property_native('user-data/bilibili_danmaku/live-render-status', {
-            active = false,
-            connected = state and state.ready or false,
-        })
+        local connected = state and state.ready or false
+        if state then state.live_status_reported = false end
+        if last_live_render_active ~= false then
+            last_live_render_active = false
+            mp.set_property_native('user-data/bilibili_danmaku/live-render-status', {
+                active = false,
+                connected = connected,
+            })
+        end
         return
     end
 
@@ -839,15 +866,21 @@ local function update_live_render_status()
     state.render_frames = (state.render_frames or 0) + 1
     local elapsed = now - state.render_started_at
     if elapsed < 0.5 then
-        mp.set_property_native('user-data/bilibili_danmaku/live-render-status', {
-            active = true,
-            connected = state.ready == true,
-            target_fps = overlay_target_fps(),
-            actual_fps = 0,
-            clock = 'monotonic',
-        })
+        if not state.live_status_reported then
+            state.live_status_reported = true
+            last_live_render_active = true
+            mp.set_property_native('user-data/bilibili_danmaku/live-render-status', {
+                active = true,
+                connected = state.ready == true,
+                target_fps = overlay_target_fps(),
+                actual_fps = 0,
+                clock = 'monotonic',
+            })
+        end
         return
     end
+    state.live_status_reported = true
+    last_live_render_active = true
     mp.set_property_native('user-data/bilibili_danmaku/live-render-status', {
         active = true,
         connected = state.ready == true,
@@ -1028,7 +1061,7 @@ local function fail(message, detail)
 end
 
 local function run_async(args, callback)
-    mp.command_native_async({
+    return mp.command_native_async({
         name = 'subprocess',
         playback_only = false,
         capture_stdout = true,
@@ -1244,6 +1277,7 @@ end
 -- file-producing steps, so use the output itself as the completion signal.
 local function start_vod_output_job(token, source_path, phase, args, output_path, decode, on_ready, error_message, error_path)
     local finished = false
+    local job_handle = nil
     local deadline = mp.get_time() + 20
     mp.set_property_native('user-data/bilibili_danmaku/vod-load-status', {
         phase = phase,
@@ -1251,9 +1285,17 @@ local function start_vod_output_job(token, source_path, phase, args, output_path
         source = source_path,
     })
 
+    local function abort_job()
+        if job_handle ~= nil then
+            pcall(mp.abort_async_command, job_handle)
+            job_handle = nil
+        end
+    end
+
     local function fail_job(detail)
         if finished then return end
         finished = true
+        abort_job()
         if token == request_id then
             mp.set_property_native('user-data/bilibili_danmaku/vod-load-status', {
                 phase = 'failed',
@@ -1270,6 +1312,7 @@ local function start_vod_output_job(token, source_path, phase, args, output_path
         if finished then return end
         if not vod_request_is_current(token, source_path) then
             finished = true
+            abort_job()
             cancel_vod_request(token)
             return
         end
@@ -1278,6 +1321,7 @@ local function start_vod_output_job(token, source_path, phase, args, output_path
         local decoded = contents and decode(contents) or nil
         if decoded ~= nil then
             finished = true
+            job_handle = nil
             on_ready(decoded)
             return
         end
@@ -1298,7 +1342,7 @@ local function start_vod_output_job(token, source_path, phase, args, output_path
     -- mpv can report an empty async error before a Windows child process has
     -- finished flushing its redirected output.  Start the job here, but use
     -- only the output watcher below for both completion and failure.
-    run_async(args, function() end)
+    job_handle = run_async(args, function() job_handle = nil end)
     watch_output()
 end
 
@@ -1382,7 +1426,8 @@ queue_live_normal = function(state, event)
             break
         end
         local safe_delay = previous.width * previous.duration / (width + previous.width) + 0.12
-        if now - previous.started_at >= safe_delay then
+        local arrival_left = now + width * duration / (width + message_width)
+        if now - previous.started_at >= safe_delay and arrival_left >= (previous.expires_at + 0.12) then
             lane = index
             break
         end
@@ -1663,6 +1708,7 @@ local function apply_preload_cid()
     -- 文件注入为带 cid 的 video 上下文，使 D 键弹幕 / 自动加载能够工作。
     local preload_cid = tonumber(opts.preload_cid) or 0
     if preload_cid <= 0 then return end
+    opts.preload_cid = 0
     if current_source_kind() then return end
     local item = playlist_item()
     local source_path = item and (item.filename or item.path) or ''
@@ -1825,6 +1871,8 @@ local function menu_event(json)
             return
         end
         save_persisted()
+        render_live_overlay()
+        render_vod_overlay()
         update_open_menu()
         return
     end
@@ -1888,7 +1936,10 @@ live_poll_timer = mp.add_periodic_timer(0.1, poll_live_events)
 live_poll_timer:kill()
 render_timer = mp.add_periodic_timer(1 / 60, render_danmaku_overlays)
 render_timer:kill()
-mp.observe_property('mouse-pos', 'native', function() refresh_live_close_target() end)
+mp.observe_property('mouse-pos', 'native', function()
+    if (not live_state or #(live_state.cards or {}) == 0) and not live_close_binding_active then return end
+    refresh_live_close_target()
+end)
 mp.observe_property('display-fps', 'number', function()
     update_render_timer()
 end)

@@ -35,6 +35,7 @@ WORKSPACE = ROOT.parent.parent
 # extension protocol); the older v12 build could not reach the extension.
 COOKIE_BRIDGE = ROOT / "chrome_cookie_bridge" / "publish_v13" / "mpv-cookie-bridge.exe"
 MAX_REQUEST_BYTES = 128 * 1024
+MAX_SUBTITLE_REQUEST_BYTES = 4 * 1024 * 1024
 # A WAV is 44 bytes of header + 16-bit mono PCM at 16 kHz (32000 B/s).  When a
 # capture seeks past the audio stream's end, ffmpeg emits a header-only (or
 # trivially short) WAV.  Such a clip must never be sent to Whisper, which
@@ -560,6 +561,14 @@ class WhisperBridge:
                 # The route this reader holds may be what just failed; force a
                 # fresh resolve and respawn on the next request.
                 item.kill()
+
+    def close_all_sessions(self) -> None:
+        with self._lock:
+            sessions = list(self._live_sessions.values()) + list(self._vod_sessions.values())
+            self._live_sessions.clear()
+            self._vod_sessions.clear()
+        for item in sessions:
+            item.kill()
 
     def cancel(self, request_id: str) -> bool:
         with self._lock:
@@ -1206,7 +1215,7 @@ class WhisperBridge:
                     # still good and must be kept.  A transient failure (VOD
                     # decoder still filling) keeps its session too: the retry
                     # continues waiting against the same decoder.
-                    refresh_session = (
+                    refresh_session = force_refresh or (
                         attempt > 0
                         and last_error is not None
                         and last_error.stage != "whisper"
@@ -1288,9 +1297,9 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def read_json(self) -> dict[str, Any]:
+    def read_json(self, max_bytes: int = MAX_REQUEST_BYTES) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0 or length > MAX_REQUEST_BYTES:
+        if length <= 0 or length > max_bytes:
             raise BridgeError("invalid request length")
         try:
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -1317,7 +1326,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
-            payload = self.read_json()
+            limit = MAX_SUBTITLE_REQUEST_BYTES if self.path == "/subtitle" else MAX_REQUEST_BYTES
+            payload = self.read_json(limit)
             if self.path == "/subtitle":
                 content = text(payload.get("content"))
                 if not content:
@@ -1343,6 +1353,10 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(500, {"ok": False, "stage": "bridge", "error": f"bridge internal error: {error}"})
 
     def do_DELETE(self) -> None:
+        if self.path == "/sessions":
+            self.server.bridge.close_all_sessions()
+            self.json_response(200, {"ok": True})
+            return
         if self.path == "/subtitle":
             self.server.bridge.clear_subtitles()
             self.json_response(200, {"ok": True})

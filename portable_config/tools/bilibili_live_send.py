@@ -77,6 +77,12 @@ def send_danmaku(opener, room_id: int, message: str, csrf: str) -> dict:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser()
     parser.add_argument("--room", type=int, required=True)
     parser.add_argument("--message", required=True)

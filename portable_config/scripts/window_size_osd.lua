@@ -61,6 +61,10 @@ end
 
 -- 以当前窗口宽高为基准按像素步进调整；另一方向按比例同步，保持窗口形状不变
 local function resize(dw, dh)
+	if mp.get_property_bool('fullscreen', false) or mp.get_property_bool('window-maximized', false) then
+		mp.osd_message('全屏或最大化状态下无法微调窗口尺寸', 1.2)
+		return
+	end
 	local w, h = read_size()
 	if not w then return end
 	local nw, nh

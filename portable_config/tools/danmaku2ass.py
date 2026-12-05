@@ -954,8 +954,14 @@ def Danmaku2ASS(input_files, input_format, output_file, stage_width, stage_heigh
                 'dropped': stats['dropped'],
                 'skipped_advanced': stats['skipped_advanced'],
             }
-            with ConvertToFile(overlay_output, 'w', encoding='utf-8', errors='replace', newline='\n') as overlay_file:
-                json.dump(manifest, overlay_file, ensure_ascii=False, separators=(',', ':'))
+            if isinstance(overlay_output, str):
+                tmp_overlay = overlay_output + '.tmp'
+                with ConvertToFile(tmp_overlay, 'w', encoding='utf-8', errors='replace', newline='\n') as overlay_file:
+                    json.dump(manifest, overlay_file, ensure_ascii=False, separators=(',', ':'))
+                os.replace(tmp_overlay, overlay_output)
+            else:
+                with ConvertToFile(overlay_output, 'w', encoding='utf-8', errors='replace', newline='\n') as overlay_file:
+                    json.dump(manifest, overlay_file, ensure_ascii=False, separators=(',', ':'))
     finally:
         if fo and output_file and fo != output_file:
             fo.close()

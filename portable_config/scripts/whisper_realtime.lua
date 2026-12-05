@@ -349,6 +349,8 @@ local function build_srt(reference_time)
             event.rescued = true
             start_time = math.min(start_time, math.max(0, reference_time - 0.05))
             finish_time = math.max(finish_time, reference_time + LATE_CUE_GRACE_SECONDS)
+            event.start = start_time
+            event.finish = finish_time
         end
         if finish_time >= lower and start_time <= upper then
             number = number + 1
@@ -393,6 +395,19 @@ end
 local function bridge_url(path)
     if not state.bridge_port then return nil end
     return 'http://127.0.0.1:' .. tostring(state.bridge_port) .. path
+end
+
+local function close_remote_sessions()
+    local endpoint = bridge_url('/sessions')
+    if not endpoint then return end
+    pcall(mp.command_native_async, {
+        name = 'subprocess',
+        args = {CURL, '--silent', '--show-error', '--max-time', '2', '--request', 'DELETE', endpoint},
+        capture_stdout = true,
+        capture_stderr = true,
+        capture_size = 64 * 1024,
+        playback_only = false,
+    }, function() end)
 end
 
 local function clear_remote_subtitles()
@@ -473,13 +488,15 @@ local function refresh_track(reference_time)
     end
 
     -- 固定 token：内容总是落在同一个 URL 上，已有轨道可原位 sub-reload 更新。
+    -- 通过 stdin_data 传给 curl (--data-binary @-)，彻底避开 Windows 32KB 命令行长度上限。
     local upload_payload = utils.format_json({content = srt, token = SUBTITLE_TOKEN})
     local job_id
     job_id = mp.command_native_async({
         name = 'subprocess',
         args = {CURL, '--silent', '--show-error', '--fail', '--connect-timeout', '2', '--max-time', '8',
             '--request', 'POST', '--header', 'Content-Type: application/json',
-            '--data-binary', upload_payload, endpoint},
+            '--data-binary', '@-', endpoint},
+        stdin_data = upload_payload,
         capture_stdout = true,
         capture_stderr = true,
         capture_size = CAPTURE_SIZE,
@@ -537,7 +554,9 @@ local function configured_proxy()
         end
     end
     local proxy = mp.get_property('http-proxy')
-    return proxy and proxy ~= '' and proxy or nil
+    if proxy and proxy ~= '' then return proxy end
+    local router_proxy = mp.get_property_native('user-data/proxy_router/proxy')
+    return type(router_proxy) == 'string' and router_proxy ~= '' and router_proxy or nil
 end
 
 -- 解析翻译接口响应，返回拼接后的译文；非法返回空串。
@@ -971,8 +990,18 @@ local function probe_server()
     end)
 end
 
+local tick_timer
+local STARTUP_TIMEOUT_SECONDS = 30
+
 local function probe_bridge()
     if state.bridge_state ~= 'starting' or state.bridge_probe_job then return end
+    if state.bridge_started_at and (mp.get_time() - state.bridge_started_at) > STARTUP_TIMEOUT_SECONDS then
+        state.bridge_state = 'stopped'
+        kill_server_pid(state.bridge_pid)
+        state.bridge_pid = nil
+        show_error_once('Whisper 内存桥接服务启动超时（端口可能被占用）')
+        return
+    end
     state.bridge_probe_job = mp.command_native_async({
         name = 'subprocess',
         args = {CURL, '--silent', '--show-error', '--fail', '--max-time', '1',
@@ -995,8 +1024,10 @@ local function powershell_quote(value)
 end
 
 local function start_bridge()
-    state.bridge_port = 18800 + math.random(0, 799)
+    -- 使用 20800-21799 高位安全端口区间，避开 Windows 常见系统保留端口段
+    state.bridge_port = 20800 + math.random(0, 999)
     state.bridge_state = 'launching'
+    state.bridge_started_at = mp.get_time()
     local token = state.generation
     local bridge_args = {REQUEST_BRIDGE, '--serve', '--port', tostring(state.bridge_port)}
     local quoted_args = {}
@@ -1022,6 +1053,7 @@ local function start_bridge()
         if success and result and result.status == 0 and pid then
             state.bridge_pid = pid
             state.bridge_state = 'starting'
+            state.bridge_started_at = mp.get_time()
         else
             state.bridge_state = 'stopped'
             show_error_once('Whisper 内存桥接服务无法启动')
@@ -1034,6 +1066,7 @@ local function start_server()
     -- 改用 20000-20799 安全区间，避免 whisper-server 启动即退出的问题。
     state.port = 20000 + math.random(0, 799)
     state.server_state = 'launching'
+    state.server_started_at = mp.get_time()
     local token = state.generation
     local server_args = {
         '-m', WHISPER_MODEL,
@@ -1064,6 +1097,7 @@ local function start_server()
         if success and result and result.status == 0 and pid then
             state.server_pid = pid
             state.server_state = 'starting'
+            state.server_started_at = mp.get_time()
         else
             state.server_state = 'stopped'
             show_error_once('Whisper CUDA 服务无法启动')
@@ -1128,8 +1162,10 @@ end
 local function disable()
     if not state.enabled then return end
     state.enabled = false
+    if tick_timer then tick_timer:kill() end
     state.generation = state.generation + 1
     cancel_audio_jobs()
+    close_remote_sessions()
     clear_remote_subtitles()
     stop_server()
     stop_bridge()
@@ -1142,6 +1178,8 @@ local function disable()
     state.last_time = nil
     state.next_start = nil
     state.seek_hold_until = 0
+    state.live_persist = false
+    state.translation_cache = {}
     state.web_refresh_needed = false
     state.web_context_key = nil
     mp.osd_message('实时字幕已关闭', 2)
@@ -1175,6 +1213,7 @@ local function enable()
     reset_timeline('enable', true, true)
     start_bridge()
     start_server()
+    if tick_timer then tick_timer:resume() end
     mp.osd_message('正在启动 Whisper CUDA 实时字幕...', 3)
 end
 
@@ -1262,11 +1301,20 @@ end
 
 local function on_start_file()
     state.file_generation = state.file_generation + 1
-    if state.enabled then reset_timeline('start file', true, true) end
+    state.live_persist = false
+    state.translation_cache = {}
+    if state.enabled then
+        close_remote_sessions()
+        reset_timeline('start file', true, true)
+    end
 end
 
 local function on_end_file()
-    if state.enabled then reset_timeline('end file', true, true) end
+    state.live_persist = false
+    if state.enabled then
+        close_remote_sessions()
+        reset_timeline('end file', true, true)
+    end
 end
 
 local function on_audio_track_change()
@@ -1288,6 +1336,13 @@ local function tick()
     end
     if state.bridge_state == 'starting' then probe_bridge() end
     if state.server_state == 'starting' then
+        if state.server_started_at and (mp.get_time() - state.server_started_at) > STARTUP_TIMEOUT_SECONDS then
+            state.server_state = 'stopped'
+            kill_server_pid(state.server_pid)
+            state.server_pid = nil
+            show_error_once('Whisper CUDA 服务启动超时（请检查端口或显存）')
+            return
+        end
         probe_server()
     end
     if state.bridge_state == 'launching' or state.server_state == 'launching' then return end
@@ -1328,4 +1383,5 @@ mp.register_event('start-file', on_start_file)
 mp.register_event('file-loaded', on_file_loaded)
 mp.register_event('end-file', on_end_file)
 mp.register_event('shutdown', disable)
-mp.add_periodic_timer(0.25, tick)
+tick_timer = mp.add_periodic_timer(0.25, tick)
+tick_timer:kill()

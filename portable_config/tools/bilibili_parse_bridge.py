@@ -33,7 +33,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
-PROJECT_ROOT = ROOT.parent.parent  # e:\mpv-lazy
+PROJECT_ROOT = ROOT.parent.parent  # 播放器根目录
 MPV_EXE = PROJECT_ROOT / "mpv.exe"
 LOG_FILE = ROOT / "bilibili_parse_bridge.log"
 

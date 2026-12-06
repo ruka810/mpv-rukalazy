@@ -7,7 +7,7 @@
       - 3.5 GB 的可选 NVIDIA CUDA/TensorRT 运行库 (vs-plugins/vsmlrt-cuda) 及大型 CUDA 专属滤镜 DLL
       - 本机显卡编译的 TensorRT 缓存 (*.engine / *.engine.cache，换卡不可用)
       - C# 编译中间产物 (chrome_cookie_bridge/host/bin|obj) 与扩展签名私钥
-      - 个人运行时数据 (saved-props.json、live-favorites.json、bilibili_danmaku_state.conf、_cache、日志、_backup)
+      - 个人运行时数据 (saved-props.json、live-favorites.json、sub_*color_presets.json、bilibili_danmaku_state.conf、_cache、日志、_backup)
       - Git / 编辑器目录 (.git、.trae、.vscode、.screenshots、_release)
 
     因此标准版无需分卷即可远低于 GitHub Release 2 GiB 单文件限制；
@@ -69,7 +69,7 @@ $AlwaysExcludeRegex = @(
     '\\__pycache__\\',
     '\.(engine|engine\.cache|log|tmp|pdb|pem|crx|bak|orig|rej|pptx|pyc|pyo)$',
     '^portable_config\\(_cache|cache|watch_later)\\',
-    '^portable_config\\(saved-props\.json|live-favorites\.json|bilibili_danmaku_state\.conf)$',
+    '^portable_config\\(saved-props\.json|live-favorites\.json|sub_color_presets\.json|sub_outline_color_presets\.json|bilibili_danmaku_state\.conf)$',
     '^portable_config\\scripts\\bilibili_danmaku_state\.conf$',
     '^portable_config\\tools\\.*\.lock$',
     '^portable_config\\tools\\chrome_cookie_bridge\\(host\\(bin|obj)\\|com\.mpv_lazy\.cookie_bridge\.json$|bgutil-1\.3\.1\.zip$)',

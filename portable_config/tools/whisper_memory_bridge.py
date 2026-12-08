@@ -28,6 +28,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _win_process_guard import ProcessTreeJob, start_parent_watchdog
+
+NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 ROOT = Path(__file__).resolve().parent
 WORKSPACE = ROOT.parent.parent
@@ -105,7 +110,13 @@ class LiveSession:
     timeline via mpv's demuxer cache end.
     """
 
-    def __init__(self, key: str, resolved: ResolvedAudio, spawn_args: list[str]) -> None:
+    def __init__(
+        self,
+        key: str,
+        resolved: ResolvedAudio,
+        spawn_args: list[str],
+        job_obj: ProcessTreeJob | None = None,
+    ) -> None:
         self.key = key
         self.resolved = resolved
         self.lock = threading.Lock()
@@ -127,6 +138,8 @@ class LiveSession:
             stderr=subprocess.PIPE,
             **process_flags(),
         )
+        if job_obj is not None:
+            job_obj.assign_popen(self.process)
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
         self._stdout_thread.start()
@@ -192,6 +205,10 @@ class LiveSession:
                 return True
             return now - self.last_append < LIVE_STALL_SECONDS
 
+    def base_seconds(self) -> float:
+        with self.lock:
+            return self.base_frames / LIVE_SAMPLE_RATE
+
     def fill_seconds(self) -> float:
         with self.lock:
             return self.total_frames / LIVE_SAMPLE_RATE
@@ -244,7 +261,13 @@ class VodSession:
     session keeps serving slices out of the retained buffer afterwards.
     """
 
-    def __init__(self, key: str, resolved: ResolvedAudio, spawn_args: list[str]) -> None:
+    def __init__(
+        self,
+        key: str,
+        resolved: ResolvedAudio,
+        spawn_args: list[str],
+        job_obj: ProcessTreeJob | None = None,
+    ) -> None:
         self.key = key
         self.resolved = resolved
         self.lock = threading.Lock()
@@ -264,6 +287,8 @@ class VodSession:
             stderr=subprocess.PIPE,
             **process_flags(),
         )
+        if job_obj is not None:
+            job_obj.assign_popen(self.process)
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
         self._stdout_thread.start()
@@ -487,15 +512,106 @@ def ffmpeg_input_args(resolved: ResolvedAudio) -> list[str]:
 
 
 class WhisperBridge:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        whisper_exe: str = "",
+        whisper_model: str = "",
+        whisper_port: int = 0,
+        whisper_device: str = "auto",
+        whisper_threads: int = 4,
+    ) -> None:
         self._cache: dict[str, ResolvedAudio] = {}
         self._subtitle_cache: dict[str, str] = {}
         self._jobs: dict[str, subprocess.Popen[bytes]] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
         self._live_sessions: dict[str, LiveSession] = {}
         self._vod_sessions: dict[str, VodSession] = {}
         self._lock = threading.RLock()
+        self._job_obj = ProcessTreeJob()
+        self._whisper_exe = whisper_exe
+        self._whisper_model = whisper_model
+        self._whisper_port = whisper_port
+        self._whisper_device = (whisper_device or "auto").lower()
+        self._whisper_threads = max(1, int(whisper_threads or 4))
+        self._whisper_proc: subprocess.Popen[bytes] | None = None
+        self._whisper_mode = "cpu" if self._whisper_device == "cpu" else "cuda"
         self._reaper = threading.Thread(target=self._reap_idle_sessions, daemon=True)
         self._reaper.start()
+        if self._whisper_exe and self._whisper_model and self._whisper_port > 0:
+            self.start_whisper_server(use_cpu=(self._whisper_device == "cpu"))
+
+    def start_whisper_server(self, use_cpu: bool = False) -> bool:
+        with self._lock:
+            self.stop_whisper_server()
+            if not self._whisper_exe or not self._whisper_model or self._whisper_port <= 0:
+                return False
+            args = [
+                self._whisper_exe,
+                "-m", self._whisper_model,
+                "--host", "127.0.0.1",
+                "--port", str(self._whisper_port),
+                "-l", "auto",
+            ]
+            if use_cpu:
+                args.extend(["-ng", "-t", str(self._whisper_threads)])
+            try:
+                proc = subprocess.Popen(
+                    args,
+                    cwd=str(ROOT),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    **process_flags(),
+                )
+            except OSError:
+                return False
+            self._job_obj.assign_popen(proc)
+            self._whisper_proc = proc
+            self._whisper_mode = "cpu" if use_cpu else "cuda"
+            return True
+
+    def stop_whisper_server(self) -> None:
+        with self._lock:
+            proc = self._whisper_proc
+            self._whisper_proc = None
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            except Exception:
+                pass
+
+    def whisper_server_status(self) -> dict[str, Any]:
+        with self._lock:
+            proc = self._whisper_proc
+            managed = bool(self._whisper_exe and self._whisper_model and self._whisper_port > 0)
+            alive = proc is not None and proc.poll() is None
+            exit_code = None if proc is None else proc.poll()
+            return {
+                "managed": managed,
+                "alive": alive,
+                "mode": self._whisper_mode,
+                "port": self._whisper_port,
+                "exit_code": exit_code,
+            }
+
+    def shutdown(self) -> None:
+        self.close_all_sessions()
+        self.stop_whisper_server()
+        with self._lock:
+            for ev in self._cancel_events.values():
+                ev.set()
+            jobs = list(self._jobs.values())
+            self._jobs.clear()
+        for proc in jobs:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except OSError:
+                pass
+        self._job_obj.terminate()
+        self._job_obj.close()
 
     def _reap_idle_sessions(self) -> None:
         while True:
@@ -572,9 +688,12 @@ class WhisperBridge:
 
     def cancel(self, request_id: str) -> bool:
         with self._lock:
+            ev = self._cancel_events.get(request_id)
+            if ev is not None:
+                ev.set()
             process = self._jobs.get(request_id)
         if process is None or process.poll() is not None:
-            return False
+            return ev is not None
         try:
             if os.name == "nt":
                 subprocess.run(
@@ -588,27 +707,46 @@ class WhisperBridge:
                 process.terminate()
             return True
         except OSError:
-            return False
+            return ev is not None
 
-    def run_ytdlp(self, args: list[str]) -> dict[str, Any]:
+    def _check_cancelled(self, cancel_event: threading.Event | None) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise BridgeError("request cancelled", "cancelled", transient=True)
+
+    def run_ytdlp(self, args: list[str], request_id: str = "", cancel_event: threading.Event | None = None) -> dict[str, Any]:
         if not COOKIE_BRIDGE.is_file():
             raise BridgeError("mpv Cookie Bridge is unavailable", "resolve")
+        self._check_cancelled(cancel_event)
         command = [str(COOKIE_BRIDGE), *args]
-        result = subprocess.run(
+        proc = subprocess.Popen(
             command,
             cwd=str(WORKSPACE),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
-            timeout=70,
-            check=False,
             **process_flags(),
         )
-        if result.returncode != 0:
-            detail = result.stderr.decode("utf-8", "replace").strip()
-            raise BridgeError(f"yt-dlp resolve failed ({result.returncode}): {detail[-900:]}", "resolve")
+        self._job_obj.assign_popen(proc)
+        if request_id:
+            with self._lock:
+                self._jobs[request_id] = proc
         try:
-            data = json.loads(result.stdout.decode("utf-8", "replace"))
+            stdout, stderr = proc.communicate(timeout=70)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise BridgeError("yt-dlp resolve timed out", "resolve")
+        finally:
+            if request_id:
+                with self._lock:
+                    if self._jobs.get(request_id) is proc:
+                        self._jobs.pop(request_id, None)
+        self._check_cancelled(cancel_event)
+        if proc.returncode != 0:
+            detail = stderr.decode("utf-8", "replace").strip()
+            raise BridgeError(f"yt-dlp resolve failed ({proc.returncode}): {detail[-900:]}", "resolve")
+        try:
+            data = json.loads(stdout.decode("utf-8", "replace"))
         except json.JSONDecodeError as error:
             raise BridgeError(f"yt-dlp returned invalid JSON: {error}", "resolve") from error
         if not isinstance(data, dict):
@@ -722,7 +860,7 @@ class WhisperBridge:
             headers["Cookie"] = cookies
         request = urllib.request.Request(api_url, headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=20) as response:
+            with NO_PROXY_OPENER.open(request, timeout=20) as response:
                 data = json.loads(response.read().decode("utf-8", "replace"))
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
             raise BridgeError(f"Bilibili live play-info request failed: {error}", "resolve") from error
@@ -837,7 +975,7 @@ class WhisperBridge:
                 return resolved
 
         try:
-            metadata = self.run_ytdlp([*common_args, page_url])
+            metadata = self.run_ytdlp([*common_args, page_url], request_id=text(payload.get("request_id")), cancel_event=payload.get("_cancel_event"))
             audio = payload.get("audio") if isinstance(payload.get("audio"), dict) else {}
             chosen, selection = self.choose_format(metadata, audio)
             selected = metadata
@@ -847,7 +985,7 @@ class WhisperBridge:
             # just that selected format only when the direct in-memory result is
             # insufficient.
             if not source:
-                selected = self.run_ytdlp([*common_args, "--format", text(chosen.get("format_id")), page_url])
+                selected = self.run_ytdlp([*common_args, "--format", text(chosen.get("format_id")), page_url], request_id=text(payload.get("request_id")), cancel_event=payload.get("_cancel_event"))
                 source = text(selected.get("url"))
             if not source:
                 requested = selected.get("requested_formats")
@@ -919,13 +1057,17 @@ class WhisperBridge:
         args.extend(ffmpeg_input_args(resolved))
         if resolved.is_live and resolved.is_hls_live:
             args.extend(["-live_start_index", "-2"])
+        # 混合定位：长视频先在输入端前置快速跳转（留 5s 关键帧安全余量），再在输出端精确定位，
+        # 既保持毫秒级采样准确度，又避免 1 小时处每次切片从 00:00:00 全片重解码。
+        fine_seek = start
+        if seekable and start > 5.0:
+            fast_seek = start - 5.0
+            fine_seek = 5.0
+            args.extend(["-ss", f"{fast_seek:.3f}"])
         capture_started = time.monotonic()
         args.extend(["-i", resolved.source])
-        # Input-side seek can land on a container/keyframe boundary.  Audio
-        # trimming after input is slower but gives the timeline its requested
-        # sample position without affecting mpv's own demuxer.
-        if seekable:
-            args.extend(["-ss", f"{start:.3f}"])
+        if seekable and fine_seek > 0.0:
+            args.extend(["-ss", f"{fine_seek:.3f}"])
         args.extend([
             "-map", map_spec,
             "-vn", "-sn", "-dn",
@@ -940,6 +1082,7 @@ class WhisperBridge:
             stderr=subprocess.PIPE,
             **process_flags(),
         )
+        self._job_obj.assign_popen(process)
         with self._lock:
             self._jobs[request_id] = process
         try:
@@ -987,7 +1130,7 @@ class WhisperBridge:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=95) as response:
+            with NO_PROXY_OPENER.open(request, timeout=95) as response:
                 data = json.loads(response.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", "replace")
@@ -998,34 +1141,38 @@ class WhisperBridge:
             raise BridgeError("Whisper returned a non-object response", "whisper")
         return data
 
-    def live_session_for(self, payload: dict[str, Any], force_fresh: bool) -> LiveSession | None:
-        """Return a healthy persistent live reader for this source, if any.
-
-        A healthy session is reused as-is (skipping yt-dlp resolution entirely)
-        because the reader already holds a working route to the same audio.
-        Returns None when the source turns out not to be live; the caller then
-        falls back to the regular per-chunk capture path.
-        """
+    def live_session_for(
+        self,
+        payload: dict[str, Any],
+        force_fresh: bool,
+        cancel_event: threading.Event | None = None,
+    ) -> LiveSession | None:
         key = self.cache_key(payload)
         if not force_fresh:
             with self._lock:
                 session = self._live_sessions.get(key)
                 if session is not None and session.healthy():
                     return session
+        self._check_cancelled(cancel_event)
         resolved = self.source_for(payload, force_fresh)
+        self._check_cancelled(cancel_event)
         if not resolved.is_live:
             return None
-        return self.spawn_live_session(key, resolved)
+        return self.spawn_live_session(key, resolved, cancel_event=cancel_event)
 
-    def spawn_live_session(self, key: str, resolved: ResolvedAudio) -> LiveSession:
+    def spawn_live_session(
+        self,
+        key: str,
+        resolved: ResolvedAudio,
+        cancel_event: threading.Event | None = None,
+    ) -> LiveSession:
+        self._check_cancelled(cancel_event)
         ffmpeg = ffmpeg_path()
         if not shutil.which(ffmpeg) and not Path(ffmpeg).is_file():
             raise BridgeError("ffmpeg was not found", "capture")
         args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-rw_timeout", "15000000"]
         args.extend(ffmpeg_input_args(resolved))
         if resolved.is_hls_live:
-            # Start at the newest published segment: the reader then follows the
-            # edge continuously, so no extra back-off segments are required.
             args.extend(["-live_start_index", "-1"])
         args.extend([
             "-i", resolved.source,
@@ -1035,39 +1182,47 @@ class WhisperBridge:
             "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
         ])
         with self._lock:
+            self._check_cancelled(cancel_event)
             old = self._live_sessions.get(key)
         if old is not None:
             old.kill()
-        session = LiveSession(key, resolved, args)
+        session = LiveSession(key, resolved, args, job_obj=self._job_obj)
         with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                session.kill()
+                raise BridgeError("request cancelled", "cancelled", transient=True)
             self._live_sessions[key] = session
         return session
 
-    def vod_session_for(self, payload: dict[str, Any], force_fresh: bool) -> VodSession:
-        """Return a healthy sequential VOD decoder for this web source.
-
-        A healthy session is reused as-is (skipping yt-dlp resolution entirely)
-        because its reader already holds a working route to the same audio.
-        The caller only reaches here for non-live web sources.
-        """
+    def vod_session_for(
+        self,
+        payload: dict[str, Any],
+        force_fresh: bool,
+        cancel_event: threading.Event | None = None,
+    ) -> VodSession:
         key = self.cache_key(payload)
         if not force_fresh:
             with self._lock:
                 session = self._vod_sessions.get(key)
                 if session is not None and not session.error:
                     return session
+        self._check_cancelled(cancel_event)
         resolved = self.source_for(payload, force_fresh)
+        self._check_cancelled(cancel_event)
         if resolved.is_live:
             raise BridgeError("web source switched to live mid-session", "capture")
-        return self.spawn_vod_session(key, resolved)
+        return self.spawn_vod_session(key, resolved, cancel_event=cancel_event)
 
-    def spawn_vod_session(self, key: str, resolved: ResolvedAudio) -> VodSession:
+    def spawn_vod_session(
+        self,
+        key: str,
+        resolved: ResolvedAudio,
+        cancel_event: threading.Event | None = None,
+    ) -> VodSession:
+        self._check_cancelled(cancel_event)
         ffmpeg = ffmpeg_path()
         if not shutil.which(ffmpeg) and not Path(ffmpeg).is_file():
             raise BridgeError("ffmpeg was not found", "capture")
-        # Sequential decode from zero: absolutely no -ss.  Seeking these DASH
-        # m4s routes through HTTP Range is unreliable, but a plain full read
-        # decodes the correct timeline every time.
         args = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-rw_timeout", "15000000"]
         args.extend(ffmpeg_input_args(resolved))
         args.extend([
@@ -1078,11 +1233,15 @@ class WhisperBridge:
             "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
         ])
         with self._lock:
+            self._check_cancelled(cancel_event)
             old = self._vod_sessions.get(key)
         if old is not None:
             old.kill()
-        session = VodSession(key, resolved, args)
+        session = VodSession(key, resolved, args, job_obj=self._job_obj)
         with self._lock:
+            if cancel_event is not None and cancel_event.is_set():
+                session.kill()
+                raise BridgeError("request cancelled", "cancelled", transient=True)
             self._vod_sessions[key] = session
         return session
 
@@ -1092,15 +1251,14 @@ class WhisperBridge:
         endpoint: str,
         payload: dict[str, Any],
         started: float,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
         start = max(0.0, number(payload.get("start")))
         duration = min(max(number(payload.get("duration"), 6.0), 1.0), 30.0)
         end = start + duration
         t_recv = time.monotonic()
-        # Wait until the sequential decoder has covered the requested window.
-        # ffmpeg decodes far faster than realtime, so this only takes real time
-        # right after spawn or after a deep forward seek.
         while True:
+            self._check_cancelled(cancel_event)
             with session.lock:
                 base = session.base_frames / LIVE_SAMPLE_RATE
                 filled = session.total_frames / LIVE_SAMPLE_RATE
@@ -1109,23 +1267,24 @@ class WhisperBridge:
             if error:
                 raise BridgeError(f"vod capture stopped: {error}", "capture")
             if start + 0.05 < base:
-                # The window predates the retained buffer (a seek far back on a
-                # very long video).  Invalidate so the retry rebuilds from zero.
                 raise BridgeError("vod window fell out of the retained buffer", "capture")
             if filled >= end or eof:
                 break
             if time.monotonic() - t_recv > VOD_FILL_TIMEOUT:
-                # The decoder is still working through the file; keep it alive
-                # and let the caller retry against the same session.
                 raise BridgeError(
                     "vod capture is still decoding the requested window", "capture", transient=True
                 )
-            time.sleep(0.05)
+            if cancel_event is not None:
+                cancel_event.wait(0.05)
+            else:
+                time.sleep(0.05)
+        self._check_cancelled(cancel_event)
         pcm = session.slice_window(start, min(end, session.fill_seconds()))
         with session.lock:
             session.last_used = time.monotonic()
         if len(pcm) < MIN_AUDIO_BYTES:
             raise BridgeError("vod window is empty", "capture", empty=True)
+        self._check_cancelled(cancel_event)
         response = self.whisper(endpoint, wav_bytes(pcm))
         response["ok"] = True
         response["is_live"] = False
@@ -1146,47 +1305,59 @@ class WhisperBridge:
         payload: dict[str, Any],
         attempt_payload: dict[str, Any],
         started: float,
+        cancel_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        t_recv = time.monotonic()
+        # t_recv 对齐到请求进入桥接时的 started，避免首段包含 yt-dlp/ffmpeg 启动耗时导致字幕早出 3~10s
+        t_recv = started
+        wait_started = time.monotonic()
         chunk = min(max(number(payload.get("live_chunk"), 4.0), 2.0), 10.0)
         overlap = min(max(number(payload.get("live_overlap"), 1.2), 0.0), chunk / 2.0)
         respawned = False
-        # Wait until the ring buffer holds a full new window.  The wait itself
-        # paces the request cadence: each cycle consumes (chunk - overlap)
-        # seconds of fresh audio, so coverage stays gapless.
         while True:
+            self._check_cancelled(cancel_event)
             if not session.healthy():
                 if respawned:
                     raise BridgeError(f"live capture stopped: {session.error}", "capture")
                 resolved = self.source_for(attempt_payload, True)
+                self._check_cancelled(cancel_event)
                 if not resolved.is_live:
                     raise BridgeError("live source is no longer live", "capture")
-                session = self.spawn_live_session(session.key, resolved)
+                session = self.spawn_live_session(session.key, resolved, cancel_event=cancel_event)
                 respawned = True
-            start = max(0.0, session.served_until - overlap)
+            # 若暂停/卡顿超过 90s 环形缓冲被裁剪，自动将游标快进到缓冲起点，彻底消除永久空切片死锁
+            base_sec = session.base_seconds()
+            start = max(base_sec, session.served_until - overlap)
             need_end = start + chunk
             if session.fill_seconds() >= need_end:
                 break
-            if time.monotonic() - t_recv > 30.0:
+            if time.monotonic() - wait_started > 30.0:
                 raise BridgeError("live capture stalled waiting for audio", "capture")
-            time.sleep(0.08)
+            if cancel_event is not None:
+                cancel_event.wait(0.08)
+            else:
+                time.sleep(0.08)
+        self._check_cancelled(cancel_event)
         pcm, edge_wall = session.slice_window(start, min(need_end, session.fill_seconds()))
-        end = start + len(pcm) / LIVE_BYTES_PER_SECOND
+        actual_start = max(start, session.base_seconds())
+        end = actual_start + len(pcm) / LIVE_BYTES_PER_SECOND
         with session.lock:
             session.served_until = max(session.served_until, end)
             session.last_used = time.monotonic()
         if len(pcm) < MIN_AUDIO_BYTES:
             raise BridgeError("live window is empty", "capture", empty=True)
+        self._check_cancelled(cancel_event)
         response = self.whisper(endpoint, wav_bytes(pcm))
+        now_resp = time.monotonic()
         response["ok"] = True
         response["live_persist"] = True
         response["t_recv"] = t_recv
         response["edge_wall"] = edge_wall
-        response["window_duration"] = end - start
-        response["capture_offset"] = t_recv - started
-        response["capture_started_after"] = t_recv - started
-        response["capture_finished_after"] = time.monotonic() - started
-        response["capture_duration"] = end - start
+        response["edge_age"] = max(0.0, now_resp - edge_wall)
+        response["window_duration"] = end - actual_start
+        response["capture_offset"] = wait_started - started
+        response["capture_started_after"] = wait_started - started
+        response["capture_finished_after"] = now_resp - started
+        response["capture_duration"] = end - actual_start
         response["audio_selection"] = session.resolved.selection
         response["web_source"] = True
         response["is_live"] = True
@@ -1197,75 +1368,78 @@ class WhisperBridge:
         request_id = text(payload.get("request_id")) or uuid.uuid4().hex
         if not endpoint:
             raise BridgeError("missing Whisper endpoint", "whisper")
+        cancel_event = threading.Event()
+        with self._lock:
+            self._cancel_events[request_id] = cancel_event
         started = time.monotonic()
         is_web = bool(text(payload.get("page_url")) and text(payload.get("web_kind")))
         force_refresh = bool(payload.get("refresh_web"))
         last_error: BridgeError | None = None
         resolved: ResolvedAudio | None = None
         session_live: bool | None = None
-        for attempt in range(2 if is_web else 1):
-            try:
-                attempt_payload = dict(payload)
-                attempt_payload["route_attempt"] = attempt
-                if attempt and text(attempt_payload.get("web_kind")).startswith("bilibili-live"):
-                    attempt_payload["prefer_bilibili_api"] = True
-                if is_web:
-                    # A retry after a capture/resolve failure must rebuild the
-                    # reader; after a whisper failure the existing reader is
-                    # still good and must be kept.  A transient failure (VOD
-                    # decoder still filling) keeps its session too: the retry
-                    # continues waiting against the same decoder.
-                    refresh_session = force_refresh or (
-                        attempt > 0
-                        and last_error is not None
-                        and last_error.stage != "whisper"
-                        and not last_error.transient
-                    )
-                    session = self.live_session_for(attempt_payload, refresh_session)
-                    if session is not None:
-                        session_live = True
-                        return self.transcribe_live(session, endpoint, payload, attempt_payload, started)
-                    vod_session = self.vod_session_for(attempt_payload, refresh_session)
-                    if vod_session is not None:
-                        session_live = False
-                        return self.transcribe_vod(vod_session, endpoint, payload, started)
-                resolved = self.source_for(attempt_payload, force_refresh or attempt > 0)
-                audio = self.capture_audio(resolved, attempt_payload, request_id)
-                response = self.whisper(endpoint, audio.data)
-                response["ok"] = True
-                response["capture_offset"] = audio.started_at - started
-                response["capture_started_after"] = audio.started_at - started
-                response["capture_finished_after"] = audio.finished_at - started
-                response["capture_duration"] = max(0.0, (len(audio.data) - 44) / 32000.0)
-                response["audio_selection"] = resolved.selection
-                response["web_source"] = is_web
-                response["is_live"] = resolved.is_live
-                return response
-            except BridgeError as error:
-                last_error = error
-                if error.empty:
-                    # The audio stream is exhausted (seek past EOF).  Surface a
-                    # clean empty transcription instead of a Whisper failure so
-                    # the Lua script advances normally without error popups.
-                    return {
-                        "ok": True,
-                        "segments": [],
-                        "is_live": resolved.is_live if resolved is not None else bool(session_live),
-                        "audio_selection": resolved.selection if resolved is not None else "live",
-                        "web_source": is_web,
-                        "capture_offset": 0.0,
-                        "capture_started_after": 0.0,
-                        "capture_finished_after": 0.0,
-                        "capture_duration": 0.0,
-                    }
-                if not is_web or attempt:
-                    break
-                if error.stage != "whisper" and not error.transient:
-                    # Whisper-side failures are unrelated to the resolved route;
-                    # keep any live reader alive and just retry the inference.
-                    # Transient failures keep their session filling.
-                    self.invalidate(payload)
-        raise last_error or BridgeError("Whisper bridge request failed", "bridge")
+        try:
+            for attempt in range(2 if is_web else 1):
+                try:
+                    self._check_cancelled(cancel_event)
+                    attempt_payload = dict(payload)
+                    attempt_payload["route_attempt"] = attempt
+                    attempt_payload["_cancel_event"] = cancel_event
+                    if attempt and text(attempt_payload.get("web_kind")).startswith("bilibili-live"):
+                        attempt_payload["prefer_bilibili_api"] = True
+                    if is_web:
+                        refresh_session = force_refresh or (
+                            attempt > 0
+                            and last_error is not None
+                            and last_error.stage != "whisper"
+                            and not last_error.transient
+                        )
+                        session = self.live_session_for(attempt_payload, refresh_session, cancel_event=cancel_event)
+                        if session is not None:
+                            session_live = True
+                            return self.transcribe_live(session, endpoint, payload, attempt_payload, started, cancel_event=cancel_event)
+                        vod_session = self.vod_session_for(attempt_payload, refresh_session, cancel_event=cancel_event)
+                        if vod_session is not None:
+                            session_live = False
+                            return self.transcribe_vod(vod_session, endpoint, payload, started, cancel_event=cancel_event)
+                    resolved = self.source_for(attempt_payload, force_refresh or attempt > 0)
+                    self._check_cancelled(cancel_event)
+                    audio = self.capture_audio(resolved, attempt_payload, request_id)
+                    self._check_cancelled(cancel_event)
+                    response = self.whisper(endpoint, audio.data)
+                    response["ok"] = True
+                    response["capture_offset"] = audio.started_at - started
+                    response["capture_started_after"] = audio.started_at - started
+                    response["capture_finished_after"] = audio.finished_at - started
+                    response["capture_duration"] = max(0.0, (len(audio.data) - 44) / 32000.0)
+                    response["audio_selection"] = resolved.selection
+                    response["web_source"] = is_web
+                    response["is_live"] = resolved.is_live
+                    return response
+                except BridgeError as error:
+                    last_error = error
+                    if error.stage == "cancelled":
+                        raise
+                    if error.empty:
+                        return {
+                            "ok": True,
+                            "segments": [],
+                            "is_live": resolved.is_live if resolved is not None else bool(session_live),
+                            "live_persist": bool(session_live),
+                            "audio_selection": resolved.selection if resolved is not None else "live",
+                            "web_source": is_web,
+                            "capture_offset": 0.0,
+                            "capture_started_after": 0.0,
+                            "capture_finished_after": 0.0,
+                            "capture_duration": 0.0,
+                        }
+                    if not is_web or attempt:
+                        break
+                    if error.stage != "whisper" and not error.transient:
+                        self.invalidate(payload)
+            raise last_error or BridgeError("Whisper bridge request failed", "bridge")
+        finally:
+            with self._lock:
+                self._cancel_events.pop(request_id, None)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1311,7 +1485,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/health":
-            self.json_response(200, {"ok": True})
+            self.json_response(200, {"ok": True, "server": self.server.bridge.whisper_server_status()})
         elif self.path.startswith("/subtitle/"):
             token = self.path[len("/subtitle/"):].split("?", 1)[0]
             if token.endswith(".srt"):
@@ -1326,6 +1500,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
+            if self.path == "/server/fallback-cpu":
+                started = self.server.bridge.start_whisper_server(use_cpu=True)
+                self.json_response(200 if started else 500, {
+                    "ok": started,
+                    "server": self.server.bridge.whisper_server_status(),
+                })
+                return
             limit = MAX_SUBTITLE_REQUEST_BYTES if self.path == "/subtitle" else MAX_REQUEST_BYTES
             payload = self.read_json(limit)
             if self.path == "/subtitle":
@@ -1375,24 +1556,54 @@ class BridgeServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address: tuple[str, int]) -> None:
+    def __init__(
+        self,
+        address: tuple[str, int],
+        whisper_exe: str = "",
+        whisper_model: str = "",
+        whisper_port: int = 0,
+        whisper_device: str = "auto",
+        whisper_threads: int = 4,
+    ) -> None:
         super().__init__(address, Handler)
-        self.bridge = WhisperBridge()
+        self.bridge = WhisperBridge(
+            whisper_exe=whisper_exe,
+            whisper_model=whisper_model,
+            whisper_port=whisper_port,
+            whisper_device=whisper_device,
+            whisper_threads=whisper_threads,
+        )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--serve", action="store_true")
     parser.add_argument("--port", type=int, default=18791)
+    parser.add_argument("--parent-pid", type=int, default=0)
+    parser.add_argument("--whisper-exe", default="")
+    parser.add_argument("--whisper-model", default="")
+    parser.add_argument("--whisper-port", type=int, default=0)
+    parser.add_argument("--whisper-device", default="auto")
+    parser.add_argument("--whisper-threads", type=int, default=4)
     args = parser.parse_args()
     if not args.serve:
         parser.error("only --serve is supported")
-    server = BridgeServer(("127.0.0.1", args.port))
+    server = BridgeServer(
+        ("127.0.0.1", args.port),
+        whisper_exe=args.whisper_exe,
+        whisper_model=args.whisper_model,
+        whisper_port=args.whisper_port,
+        whisper_device=args.whisper_device,
+        whisper_threads=args.whisper_threads,
+    )
+    if args.parent_pid > 0:
+        start_parent_watchdog(args.parent_pid, on_parent_exit=server.bridge.shutdown, force_exit=True)
     try:
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
         pass
     finally:
+        server.bridge.shutdown()
         server.server_close()
     return 0
 

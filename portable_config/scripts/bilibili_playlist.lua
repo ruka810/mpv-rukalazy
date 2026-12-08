@@ -251,7 +251,7 @@ end
 local function request_bilibili_title(bvid, callback)
     local args = bilibili_fetch_args('https://api.bilibili.com/x/web-interface/view?bvid=' .. bvid)
 
-    mp.command_native_async({
+    return mp.command_native_async({
         name = 'subprocess',
         playback_only = false,
         capture_stdout = true,
@@ -259,8 +259,13 @@ local function request_bilibili_title(bvid, callback)
         args = args,
     }, function(success, result)
         local response = success and result and result.status == 0 and utils.parse_json(result.stdout or '') or nil
-        local video = response and response.code == 0 and response.data or nil
-        callback(video and video.title or nil)
+        local code = response and tonumber(response.code) or nil
+        local stderr = tostring(result and result.stderr or '')
+        local risk_limited = (code == -352 or code == -412 or code == -101)
+            or stderr:find('HTTP 412', 1, true) ~= nil
+            or stderr:find('HTTP 429', 1, true) ~= nil
+        local video = response and code == 0 and response.data or nil
+        callback(video and video.title or nil, risk_limited, code)
     end)
 end
 
@@ -282,8 +287,15 @@ local function preload_flat_entry_titles(token, entries, callback)
     if #queue == 0 then callback() return end
 
     local next_index, active, completed = 1, 0, 0
-    local max_concurrent = 6
+    -- 降低并发至 3 并加入 120ms 轻度节流，遇 -352/-412/HTTP 412 立即熔断中止剩余预拉，防止触发 B 站风控。
+    local max_concurrent = 3
     local finished = false
+    local function finish_now()
+        if finished then return end
+        finished = true
+        cancel_title_requests()
+        callback()
+    end
     local function launch_next()
         if finished or token ~= request_id then return end
         while active < max_concurrent and next_index <= #queue do
@@ -291,17 +303,21 @@ local function preload_flat_entry_titles(token, entries, callback)
             next_index = next_index + 1
             active = active + 1
             local handle
-            handle = request_bilibili_title(entry.bvid, function(title)
+            handle = request_bilibili_title(entry.bvid, function(title, risk_limited, code)
                 if handle then active_title_handles[handle] = nil end
                 if finished or token ~= request_id then return end
+                if risk_limited then
+                    mp.msg.warn(string.format('[bilibili_playlist] Bilibili rate/risk limit hit (code=%s); stopping remaining title preload', tostring(code)))
+                    finish_now()
+                    return
+                end
                 if title and title ~= '' then entry.title = title end
                 active = active - 1
                 completed = completed + 1
                 if completed == #queue then
-                    finished = true
-                    callback()
+                    finish_now()
                 else
-                    launch_next()
+                    mp.add_timeout(0.12, launch_next)
                 end
             end)
             if handle then active_title_handles[handle] = true end

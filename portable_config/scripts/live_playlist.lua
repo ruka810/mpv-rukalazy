@@ -720,41 +720,121 @@ local function move_playlist_item(from_index, to_index)
 end
 
 local update_note
+local note_input_job = nil
+local note_dialog_open = false
+local note_dialog_token = 0
+local note_dialog_item = nil
+local note_dialog_fallback_timer = nil
+
+local function abort_note_input_job()
+    if note_dialog_fallback_timer then
+        note_dialog_fallback_timer:kill()
+        note_dialog_fallback_timer = nil
+    end
+    if note_input_job then
+        pcall(mp.abort_async_command, note_input_job)
+        note_input_job = nil
+    end
+end
+
+local function reopen_favorites_after_note_cancel()
+    note_edit_key = nil
+    note_dialog_open = false
+    note_dialog_item = nil
+    mp.add_timeout(0.02, function()
+        active_tab = 'favorites'
+        show_menu(false)
+    end)
+end
+
+local function open_note_editor_standalone(item)
+    if not item or not utils.file_info(NATIVE_INPUT_SCRIPT) then
+        reopen_favorites_after_note_cancel()
+        return
+    end
+    local wid = tostring(mp.get_property_native('window-id') or 0)
+    abort_note_input_job()
+    note_input_job = mp.command_native_async({
+        name = 'subprocess',
+        playback_only = false,
+        capture_stdout = true,
+        capture_stderr = true,
+        args = {
+            'powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
+            '-STA', '-ExecutionPolicy', 'Bypass', '-File', NATIVE_INPUT_SCRIPT,
+            '-TitleB64', base64_encode('编辑收藏备注'),
+            '-SubtitleB64', base64_encode(display_title(item)),
+            '-InitialB64', base64_encode(item.note or ''),
+            '-HintB64', base64_encode('Enter 保存 · 清空可删除 · Esc 取消'),
+            '-OwnerHwnd', wid,
+        },
+    }, function(success, result)
+        note_input_job = nil
+        note_dialog_open = false
+        note_dialog_item = nil
+        if success and result and result.status == 0 and type(result.stdout) == 'string' then
+            local encoded = result.stdout:match('^OK:([A-Za-z0-9+/=]+)')
+            if encoded ~= nil then
+                update_note(base64_decode(encoded))
+                return
+            end
+        end
+        reopen_favorites_after_note_cancel()
+    end)
+end
+
+local function handle_native_note_dialog_reply(json)
+    local data = utils.parse_json(json or '')
+    if type(data) ~= 'table' or data.token ~= note_dialog_token or not note_dialog_open then return end
+    if note_dialog_fallback_timer then
+        note_dialog_fallback_timer:kill()
+        note_dialog_fallback_timer = nil
+    end
+    if data.ok ~= true then
+        if data.error == 'busy' then
+            note_dialog_open = false
+            return
+        end
+        open_note_editor_standalone(note_dialog_item)
+        return
+    end
+    note_dialog_open = false
+    note_dialog_item = nil
+    if data.accepted == true then
+        update_note(tostring(data.text or ''))
+        return
+    end
+    reopen_favorites_after_note_cancel()
+end
 
 local function open_note_editor(item)
+    if note_dialog_open then return end
     note_edit_key = item.key
-    if mp.get_property_native('platform') == 'windows' and utils.file_info(NATIVE_INPUT_SCRIPT) then
-        -- 关闭 uosc 菜单后使用原生深色输入框，让中文输入法候选框准确跟随光标位置。
+    if mp.get_property_native('platform') == 'windows' then
+        -- 关闭 uosc 菜单后优先复用常驻 WinForms STA 宿主（<20ms 秒开，避免每次编译 csc.exe），不可用时自动回退独立脚本。
         mp.commandv('script-message-to', 'uosc', 'close-menu', MENU_TYPE)
-        local wid = tostring(mp.get_property_native('window-id') or 0)
-        mp.command_native_async({
-            name = 'subprocess',
-            playback_only = false,
-            capture_stdout = true,
-            capture_stderr = true,
-            args = {
-                'powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden',
-                '-STA', '-ExecutionPolicy', 'Bypass', '-File', NATIVE_INPUT_SCRIPT,
-                '-TitleB64', base64_encode('编辑收藏备注'),
-                '-SubtitleB64', base64_encode(display_title(item)),
-                '-InitialB64', base64_encode(item.note or ''),
-                '-HintB64', base64_encode('Enter 保存 · 清空可删除 · Esc 取消'),
-                '-OwnerHwnd', wid,
-            },
-        }, function(success, result)
-            if success and result and result.status == 0 and type(result.stdout) == 'string' then
-                local encoded = result.stdout:match('^OK:([A-Za-z0-9+/=]+)')
-                if encoded ~= nil then
-                    update_note(base64_decode(encoded))
-                    return
-                end
-            end
-            note_edit_key = nil
-            mp.add_timeout(0.02, function()
-                active_tab = 'favorites'
-                show_menu(false)
-            end)
-        end)
+        note_dialog_open = true
+        note_dialog_item = item
+        if mp.get_property_bool('user-data/uosc/native-dialog-available', false) then
+            note_dialog_token = note_dialog_token + 1
+            local token = note_dialog_token
+            local wid = tostring(mp.get_property_native('window-id') or 0)
+            mp.commandv('script-message-to', 'uosc', 'open-native-dialog', utils.format_json({
+                command = 'text_input',
+                reply_script = 'live_playlist',
+                reply_message = 'native-note-dialog-reply',
+                token = token,
+                opts = {
+                    title = '编辑收藏备注',
+                    subtitle = display_title(item),
+                    initial = item.note or '',
+                    hint = 'Enter 保存 · 清空可删除 · Esc 取消',
+                    window_id = wid,
+                },
+            }))
+            return
+        end
+        open_note_editor_standalone(item)
         return
     end
     local data = {
@@ -958,12 +1038,22 @@ mp.register_event('end-file', function(event)
     abandon_pending_favorite_load(failed and '打开收藏失败' or nil, failed)
 end)
 mp.register_event('shutdown', function()
+    abort_note_input_job()
     mp.set_property_bool(FAVORITES_ACTIVE_PROPERTY, false)
 end)
 
 mp.register_script_message('menu-event', menu_event)
 mp.register_script_message('note-event', note_event)
+mp.register_script_message('native-note-dialog-reply', handle_native_note_dialog_reply)
 mp.add_key_binding(nil, 'open', function() open_playlist(false) end)
 mp.add_key_binding(nil, 'open-cursor', function() open_playlist(true) end)
 mp.add_key_binding(nil, 'favorite-prev', function() navigate_favorites(-1) end)
 mp.add_key_binding(nil, 'favorite-next', function() navigate_favorites(1) end)
+
+-- 通过 uosc 原生 overwrite-binding 接管播放列表入口，解耦 uosc 核心硬编码
+local function register_uosc_bindings()
+    mp.commandv('script-message-to', 'uosc', 'overwrite-binding', 'playlist', 'script-binding live_playlist/open')
+    mp.commandv('script-message-to', 'uosc', 'overwrite-binding', 'playlist-cursor', 'script-binding live_playlist/open-cursor')
+end
+register_uosc_bindings()
+mp.register_script_message('uosc-version', register_uosc_bindings)

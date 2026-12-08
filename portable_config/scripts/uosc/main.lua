@@ -20,7 +20,11 @@ osd = mp.create_osd_overlay('ass-events')
 QUARTER_PI_SIN = math.sin(math.pi / 4)
 require('lib/std')
 require('lib/lang')
+-- [RUKALAZY START: focus-guard-and-native-dialog-host]
 focus_guard = require('lib/windows_focus')
+local native_tooltip = require('lib/native_tooltip')
+mp.set_property_bool('user-data/uosc/native-dialog-available', native_tooltip.available == true)
+-- [RUKALAZY END: focus-guard-and-native-dialog-host]
 
 --[[ OPTIONS ]]
 
@@ -862,22 +866,23 @@ bind_command('flash-pause-indicator', function() Elements:flash({'pause_indicato
 bind_command('flash-progress', function() Elements:flash({'progress'}) end)
 bind_command('toggle-progress', function() Elements:maybe('timeline', 'toggle_progress') end)
 bind_command('toggle-title', function() Elements:maybe('top_bar', 'toggle_title') end)
+-- [RUKALAZY START: custom-key-bindings]
 bind_command('ontop-mode', function() Elements:maybe('top_bar', 'open_ontop_menu') end)
 bind_command('decide-pause-indicator', function() Elements:maybe('pause_indicator', 'decide') end)
+-- send-live-danmaku 默认由 bilibili_danmaku 通过 overwrite-binding 接管，此处仅保留兜底
 bind_command('send-live-danmaku', function()
 	if not mp.get_property_bool('user-data/bilibili_danmaku/live-send-available', false) then
 		mp.osd_message('当前不是 Bilibili 视频或直播', 2)
 		return
 	end
-	if state.platform == 'windows' then
-		mp.commandv('script-message-to', 'bilibili_danmaku', 'open-send-dialog')
-	else
-		Elements:maybe('time', 'toggle_danmaku')
-	end
+	mp.commandv('script-message-to', 'bilibili_danmaku', 'open-send-dialog')
 end)
+-- [RUKALAZY END: custom-key-bindings]
 bind_command('menu', function() toggle_menu_with_items() end)
 bind_command('menu-blurred', function() toggle_menu_with_items({mouse_nav = true}) end)
+-- [RUKALAZY START: menu-cursor-binding]
 bind_command('menu-cursor', function() toggle_menu_with_items({mouse_nav = true, anchor_cursor = true}) end)
+-- [RUKALAZY END: menu-cursor-binding]
 bind_command('keybinds', function()
 	if Menu:is_open('keybinds') then
 		Menu:close()
@@ -929,14 +934,30 @@ bind_command('audio', create_select_tracklist_type_menu_opener({
 bind_command('video', create_select_tracklist_type_menu_opener({
 	title = ulang._vid_submenu_title, type = 'video', prop = 'vid', load_command = 'script-binding uosc/load-video',
 }))
--- The playlist UI is backed by the live favorites script so every entry point
--- (keyboard, middle mouse, control bar, and `items`) exposes the same tabs.
-bind_command('playlist', function()
-	mp.commandv('script-binding', 'live_playlist/open')
-end)
+-- [RUKALAZY START: playlist-overwritable-fallback]
+-- 默认由 live_playlist 通过 overwrite-binding 接管；未启用时回退到 uosc 内置列表。
+bind_command('playlist', create_self_updating_menu_opener({
+	title = ulang._playlist_submenu_title,
+	type = 'playlist',
+	list_prop = 'playlist',
+	serializer = function(playlist)
+		local items = {}
+		for index, item in ipairs(playlist or {}) do
+			items[index] = {
+				title = item.title or item.filename or '',
+				hint = tostring(index),
+				value = index,
+				active = item.current == true,
+			}
+		end
+		return items
+	end,
+	on_activate = function(event) mp.commandv('set', 'playlist-pos-1', tostring(event.value)) end,
+}))
 bind_command('playlist-cursor', function()
-	mp.commandv('script-binding', 'live_playlist/open-cursor')
+	mp.command('script-binding uosc/playlist')
 end)
+-- [RUKALAZY END: playlist-overwritable-fallback]
 bind_command('chapters', create_self_updating_menu_opener({
 	title = ulang._chapter_list_submenu_title,
 	type = 'chapters',
@@ -1008,6 +1029,7 @@ bind_command('items', function()
 		mp.command('script-binding uosc/open-file')
 	end
 end)
+-- [RUKALAZY START: favorites-nav-routing]
 bind_command('next', function()
 	if mp.get_property_bool('user-data/live_playlist/favorites-active', false) then
 		mp.commandv('script-binding', 'live_playlist/favorite-next')
@@ -1022,6 +1044,7 @@ bind_command('prev', function()
 		navigate_item(-1)
 	end
 end)
+-- [RUKALAZY END: favorites-nav-routing]
 bind_command('next-file', function() navigate_directory(1) end)
 bind_command('prev-file', function() navigate_directory(-1) end)
 bind_command('first', function()
@@ -1218,27 +1241,22 @@ mp.register_script_message('set', function(name, value)
 	external[name] = value
 	Elements:trigger('external_prop_' .. name, value)
 end)
-mp.register_script_message('live-danmaku', function(json)
-	local data = utils.parse_json(json or '')
-	if type(data) == 'table' then Elements:maybe('live_danmaku', 'add_normal', data) end
+-- [RUKALAZY START: native-dialog-host-message]
+mp.register_script_message('open-native-dialog', function(json)
+	local req = utils.parse_json(json or '')
+	if type(req) ~= 'table' or type(req.command) ~= 'string' then return end
+	local reply_script = type(req.reply_script) == 'string' and req.reply_script or nil
+	local reply_message = type(req.reply_message) == 'string' and req.reply_message or nil
+	local token = req.token
+	native_tooltip:open_dialog(req.command, req.opts or {}, function(result)
+		if reply_script and reply_message then
+			result = type(result) == 'table' and result or {ok = false}
+			result.token = token
+			mp.commandv('script-message-to', reply_script, reply_message, utils.format_json(result))
+		end
+	end)
 end)
-mp.register_script_message('live-superchat', function(json)
-	local data = utils.parse_json(json or '')
-	if type(data) == 'table' then Elements:maybe('live_danmaku', 'add_superchat', data) end
-end)
-mp.register_script_message('live-danmaku-clear', function()
-	Elements:maybe('live_danmaku', 'clear_normal')
-end)
-mp.register_script_message('live-superchat-clear', function()
-	Elements:maybe('live_danmaku', 'clear_superchat')
-end)
-mp.register_script_message('live-superchat-close', function(id)
-	Elements:maybe('live_danmaku', 'close_superchat', id)
-end)
-mp.register_script_message('live-danmaku-send-result', function(json)
-	local data = utils.parse_json(json or '')
-	if type(data) == 'table' then Elements:maybe('time', 'handle_danmaku_result', data) end
-end)
+-- [RUKALAZY END: native-dialog-host-message]
 mp.register_script_message('toggle-elements', function(elements) Elements:toggle(comma_split(elements)) end)
 mp.register_script_message('set-min-visibility', function(visibility, elements)
 	local fraction = tonumber(visibility)

@@ -1,6 +1,7 @@
 local mp = require 'mp'
 
-local target = mp.command_native({ 'expand-path', '~~/scripts/bilibili_danmaku.lua' })
+-- 指向目录而非 main.lua，确保 load-script 重载后 mpv 保留脚本名 `bilibili_danmaku`
+local target = mp.command_native({ 'expand-path', '~~/scripts/bilibili_danmaku' })
 local reload_pending = false
 local last_reload_at = -math.huge
 local consecutive_misses = 0

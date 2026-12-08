@@ -1,5 +1,6 @@
 """Run offline VapourSynth exports with a binary stdout -> stdin pipe."""
 
+import argparse
 from fractions import Fraction
 import json
 import math
@@ -8,6 +9,9 @@ import re
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _win_process_guard import ProcessTreeJob, start_parent_watchdog
 
 EXIT_VS_BYPASSED = 42
 MAX_REASONABLE_FPS = 240.0
@@ -103,10 +107,19 @@ def export(job):
         if start > end:
             raise RuntimeError("The selected range contains no output frames")
         vs_args = [job["vspipe"], "-c", "y4m", "--start", str(start), "--end", str(end), str(offline), "-"]
-        with tempfile.TemporaryFile() as errors:
-            producer = subprocess.Popen(vs_args, stdout=subprocess.PIPE, stderr=errors, cwd=original.parent)
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        with ProcessTreeJob() as proc_job, tempfile.TemporaryFile() as errors:
+            producer = subprocess.Popen(
+                vs_args, stdout=subprocess.PIPE, stderr=errors, cwd=original.parent,
+                creationflags=creationflags,
+            )
+            proc_job.assign_popen(producer)
             try:
-                consumer = subprocess.Popen(job["ffmpeg_args"], stdin=producer.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                consumer = subprocess.Popen(
+                    job["ffmpeg_args"], stdin=producer.stdout, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE, creationflags=creationflags,
+                )
+                proc_job.assign_popen(consumer)
                 producer.stdout.close()
                 try:
                     _, ff_errors = consumer.communicate()
@@ -133,8 +146,14 @@ def export(job):
 
 if __name__ == "__main__":
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("job_path")
+    parser.add_argument("--ppid", type=int, default=0)
+    cli_args = parser.parse_args()
+    if cli_args.ppid > 0:
+        start_parent_watchdog(cli_args.ppid)
     try:
-        export(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")))
+        export(json.loads(pathlib.Path(cli_args.job_path).read_text(encoding="utf-8")))
     except VsBypassedError as error:
         print(error, file=sys.stderr)
         sys.exit(EXIT_VS_BYPASSED)

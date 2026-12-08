@@ -72,8 +72,8 @@ def json_get(url: str, jar, ua: str, referer: str, timeout: float = 30) -> dict:
     return data
 
 
-def wbi_keys(ua: str) -> tuple[str, str]:
-    data = json_get("https://api.bilibili.com/x/web-interface/nav", None, ua, DEFAULT_REFERER)
+def wbi_keys(jar, ua: str) -> tuple[str, str]:
+    data = json_get("https://api.bilibili.com/x/web-interface/nav", jar, ua, DEFAULT_REFERER)
     wbi = ((data.get("data") or {}).get("wbi_img")) or {}
     img_url = wbi.get("img_url") or ""
     sub_url = wbi.get("sub_url") or ""
@@ -139,7 +139,7 @@ def fetch_subtitle(bvid: str, page: int, jar, ua: str, referer: str) -> tuple[st
     view = json_get("https://api.bilibili.com/x/web-interface/view?bvid=%s" % urllib.parse.quote(bvid),
                     jar, ua, referer)
     if view.get("code") != 0:
-        raise FetchError("view API error: %s" % view.get("message"))
+        raise FetchError("view API error (code=%s): %s" % (view.get("code"), view.get("message")))
     data = view.get("data") or {}
     aid = data.get("aid")
     pages = data.get("pages") or []
@@ -152,7 +152,7 @@ def fetch_subtitle(bvid: str, page: int, jar, ua: str, referer: str) -> tuple[st
 
     player = None
     try:
-        img_key, sub_key = wbi_keys(ua)
+        img_key, sub_key = wbi_keys(jar, ua)
         signed = enc_wbi({"aid": aid, "cid": cid}, img_key, sub_key)
         wbi_url = "https://api.bilibili.com/x/player/wbi/v2?" + urllib.parse.urlencode(signed)
         player = json_get(wbi_url, jar, ua, referer)
@@ -161,7 +161,7 @@ def fetch_subtitle(bvid: str, page: int, jar, ua: str, referer: str) -> tuple[st
     if not player or player.get("code") != 0:
         player = json_get("https://api.bilibili.com/x/player/v2?aid=%s&cid=%s" % (aid, cid), jar, ua, referer)
     if player.get("code") != 0:
-        raise FetchError("player API error: %s" % player.get("message"))
+        raise FetchError("player API error (code=%s): %s" % (player.get("code"), player.get("message")))
 
     player_data = player.get("data") or {}
     subtitles = ((player_data.get("subtitle") or {}).get("subtitles")) or []

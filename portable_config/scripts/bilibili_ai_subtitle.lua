@@ -33,6 +33,8 @@ local state = {
     mode = nil,                 -- nil | 'ai' | 'whisper'
     loading = false,
     generation = 0,
+    fetch_job = nil,
+    translate_job = nil,
     track_id = nil,
     srt_path = nil,
     entries = {},               -- {from, to, text, key}
@@ -45,6 +47,14 @@ local state = {
     previous_sub_pos = nil,
     previous_secondary_sub_pos = nil,
 }
+
+local function abort_job(job)
+    if job then pcall(mp.abort_async_command, job) end
+end
+
+local function whisper_is_enabled()
+    return mp.get_property_bool('user-data/whisper_realtime/enabled', false)
+end
 
 local function trim(value)
     local text = tostring(value or '')
@@ -258,7 +268,8 @@ local function do_translate(key, source_text, endpoint_index, generation)
         args[#args + 1] = proxy
     end
     args[#args + 1] = endpoint.url
-    mp.command_native_async({
+    abort_job(state.translate_job)
+    state.translate_job = mp.command_native_async({
         name = 'subprocess',
         args = args,
         capture_stdout = true,
@@ -266,6 +277,7 @@ local function do_translate(key, source_text, endpoint_index, generation)
         capture_size = 64 * 1024,
         playback_only = false,
     }, function(success, result, error_message)
+        state.translate_job = nil
         if generation ~= state.generation then return end
         local stdout = result and result.stdout or ''
         if success and result and result.status == 0 then
@@ -407,12 +419,14 @@ local function mount_ai_subtitle(srt, meta, bvid, page)
 end
 
 local function fetch_and_mount(bvid, page)
+    abort_job(state.fetch_job)
+    state.fetch_job = nil
     state.loading = true
     state.generation = state.generation + 1
     local generation = state.generation
     mp.osd_message('正在获取 B站 AI 字幕...', 3)
     local args = { PYTHON, HELPER, '--bvid', bvid, '--page', tostring(page), '--bridge', BRIDGE, '--user-agent', USER_AGENT }
-    mp.command_native_async({
+    state.fetch_job = mp.command_native_async({
         name = 'subprocess',
         args = args,
         capture_stdout = true,
@@ -420,6 +434,7 @@ local function fetch_and_mount(bvid, page)
         capture_size = 4 * 1024 * 1024,
         playback_only = false,
     }, function(success, result, error_message)
+        state.fetch_job = nil
         if generation ~= state.generation then return end
         if success and result and result.status == 0 then
             local srt = result.stdout or ''
@@ -437,6 +452,10 @@ end
 
 local function cleanup_ai()
     state.generation = state.generation + 1
+    abort_job(state.fetch_job)
+    state.fetch_job = nil
+    abort_job(state.translate_job)
+    state.translate_job = nil
     state.loading = false
     state.mode = nil
     state.ai_translate = false
@@ -472,13 +491,15 @@ local function toggle()
         return
     end
     if state.loading then
-        -- 获取中再按 Q：取消本次获取。
+        -- 获取中再按 Q：取消本次获取并立即中止子进程。
         state.generation = state.generation + 1
+        abort_job(state.fetch_job)
+        state.fetch_job = nil
         state.loading = false
         mp.osd_message('已取消获取 B站 AI 字幕', 2)
         return
     end
-    if state.mode == 'whisper' then
+    if state.mode == 'whisper' or whisper_is_enabled() then
         state.mode = nil
         mp.commandv('script-binding', 'whisper_realtime/toggle')
         return
@@ -528,10 +549,19 @@ end
 local function close_on_file_change()
     if state.mode == 'ai' or state.loading then
         cleanup_ai()
+    end
+    -- 与 whisper_realtime 跨文件常驻状态对齐，防止切文件后 Q 键状态反转或双轨冲突。
+    state.mode = whisper_is_enabled() and 'whisper' or nil
+end
+
+mp.observe_property('user-data/whisper_realtime/enabled', 'bool', function(_, enabled)
+    if enabled then
+        if state.mode == 'ai' or state.loading then cleanup_ai() end
+        state.mode = 'whisper'
     elseif state.mode == 'whisper' then
         state.mode = nil
     end
-end
+end)
 
 -- 与 whisper_realtime 相同的注册方式：命名绑定，供 input 配置的 script-binding 触发。
 mp.add_key_binding(nil, 'toggle', toggle)

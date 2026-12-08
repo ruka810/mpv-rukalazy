@@ -1,6 +1,12 @@
 local Element = require('elements/Element')
+-- [RUKALAZY START: native-tooltip-and-ime-imports]
+-- 本文件在上游 uosc v5.12.1 基础上扩展了：原生外部提示条 (native_tooltip)、
+-- 搜索框 IME 候选框跟随 (sync_ime_position)、焦点守护 (focus_guard)、
+-- 光标锚定与翻转 (anchor_cursor)、根菜单分页标签 (tabs/active_tab/on_tab)、
+-- 拖拽排序句柄 (reorder_drag) 与截断全标题悬浮提示 (full_title)。详见 docs/uosc-customizations.md。
 local native_tooltip = require('lib/native_tooltip')
 local sync_ime_position = require('lib/ime').sync_position
+-- [RUKALAZY END: native-tooltip-and-ime-imports]
 
 ---@alias MenuAction {name: string; icon?: string; label?: string; tooltip?: string; active?: boolean; filter_hidden?: boolean;}
 ---@alias MenuTab {id: string; title: string; tooltip?: string;}

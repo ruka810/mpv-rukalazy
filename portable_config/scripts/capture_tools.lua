@@ -6,6 +6,7 @@ math.randomseed(os.time() + math.floor(mp.get_time() * 1000000))
 local save_dialog = mp.command_native({'expand-path', '~~/tools/select_save_path.ps1'})
 local ffmpeg = 'ffmpeg'
 local active_temp_files = {}
+local active_async_jobs = {}
 
 local function track_temp_file(path)
     if path and path ~= '' then active_temp_files[path] = true end
@@ -16,6 +17,23 @@ local function remove_temp_file(path)
         os.remove(path)
         active_temp_files[path] = nil
     end
+end
+
+local function run_tracked_async(cmd, callback)
+    local handle
+    handle = mp.command_native_async(cmd, function(success, result, error)
+        if handle then active_async_jobs[handle] = nil end
+        if callback then callback(success, result, error) end
+    end)
+    if handle then active_async_jobs[handle] = true end
+    return handle
+end
+
+local function abort_all_async_jobs()
+    for handle in pairs(active_async_jobs) do
+        pcall(mp.abort_async_command, handle)
+    end
+    active_async_jobs = {}
 end
 
 -- 定位便携根目录下的 VSPipe.exe（脚本在 portable_config/scripts 内，向上找含 VSPipe.exe 的目录）
@@ -37,6 +55,7 @@ local vs_worker = mp.command_native({'expand-path', '~~/tools/capture_vs.py'})
 local python = mp.command_native({'expand-path', '~~/../python.exe'})
 local EXIT_VS_BYPASSED = 42
 local rendered_busy = false
+local screenshot_busy = false
 local vs_bypass_reason = nil
 local export_clip
 
@@ -207,7 +226,7 @@ local function run_powershell(mode, extra, callback)
         '-STA', '-ExecutionPolicy', 'Bypass', '-File', save_dialog, '-Mode', mode,
     }
     for _, value in ipairs(extra or {}) do table.insert(args, value) end
-    mp.command_native_async({
+    run_tracked_async({
         name = 'subprocess', args = args, capture_stdout = true, capture_stderr = true,
         playback_only = false,
     }, function(success, result)
@@ -239,21 +258,27 @@ local function with_paused_video(callback)
 end
 
 local function screenshot_original()
+    if screenshot_busy then show('正在保存截图，请稍候', 2); return end
+    screenshot_busy = true
     with_paused_video(function(resume)
+        local function done()
+            screenshot_busy = false
+            resume()
+        end
         choose_path('image', nil, function(path)
             if not path then
-                resume()
+                done()
                 return
             end
             if not image_extensions[file_extension(path)] then
-                resume()
+                done()
                 show('截图格式仅支持 PNG、JPEG 或 WebP', 3)
                 return
             end
             mp.command_native_async({
                 name = 'screenshot-to-file', filename = path, flags = 'video',
             }, function(success, _, error)
-                resume()
+                done()
                 if success then
                     show('已保存原始截图：' .. path, 3)
                 else
@@ -266,21 +291,27 @@ local function screenshot_original()
 end
 
 local function screenshot_window()
+    if screenshot_busy then show('正在保存截图，请稍候', 2); return end
+    screenshot_busy = true
     with_paused_video(function(resume)
+        local function done()
+            screenshot_busy = false
+            resume()
+        end
         choose_path('image', nil, function(path)
             if not path then
-                resume()
+                done()
                 return
             end
             if not image_extensions[file_extension(path)] then
-                resume()
+                done()
                 show('截图格式仅支持 PNG、JPEG 或 WebP', 3)
                 return
             end
             mp.command_native_async({
                 name = 'screenshot-to-file', filename = path, flags = 'scaled+subtitles',
             }, function(success, _, error)
-                resume()
+                done()
                 if success then
                     show('已保存窗口截图：' .. path, 3)
                 else
@@ -332,7 +363,7 @@ local function screenshot_rendered()
                 '-ss', string.format('%.6f', time), '-i', path,
                 '-frames:v', '1', '-vf', filter_chain(chain) or 'null', '-map', '0:v:0', output,
             }
-            mp.command_native_async({
+            run_tracked_async({
                 name = 'subprocess', args = args, capture_stderr = true, playback_only = false,
             }, function(success, result)
                 done()
@@ -530,8 +561,9 @@ local function export_clip_vs(source, start_time, duration, output, container, e
         track_temp_file(job_path)
         file:write(utils.format_json(job))
         file:close()
-        mp.command_native_async({
-            name = 'subprocess', args = {python, vs_worker, job_path},
+        local ppid = tostring(mp.get_property_number('pid', 0) or 0)
+        run_tracked_async({
+            name = 'subprocess', args = {python, vs_worker, job_path, '--ppid', ppid},
             capture_stderr = true, playback_only = false,
         }, function(success, result)
             if success and result and result.status == 0 then
@@ -631,7 +663,7 @@ export_clip = function(source, start_time, duration, output, container, embedded
 
     local function run(copy_audio)
         local args = build_export_args(source, start_time, duration, output, container, embedded, external, incompatible, copy_audio, vf_chain)
-        mp.command_native_async({
+        run_tracked_async({
             name = 'subprocess', args = args, capture_stderr = true, playback_only = false,
         }, function(success, result)
             if success and result and result.status == 0 then
@@ -814,6 +846,7 @@ mp.register_event('file-loaded', function()
 end)
 
 mp.register_event('shutdown', function()
+    abort_all_async_jobs()
     for path in pairs(active_temp_files) do
         os.remove(path)
     end

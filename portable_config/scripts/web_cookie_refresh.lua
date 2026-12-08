@@ -1,10 +1,9 @@
 local mp = require 'mp'
 local utils = require 'mp.utils'
 
--- Cookie refresh used to close Chrome and replace a Netscape cookie file.
--- The active path is now the Chrome extension bridge: all cookies stay in
--- Chrome/bridge memory and this script only exposes a harmless diagnostic for
--- legacy menu bindings.
+-- Cookie refresh uses the Chrome extension bridge: cookies are served from
+-- Chrome/bridge memory with TTL caching and singleflight deduplication; a
+-- change-only fallback file in _cache/cookies is cleaned automatically on exit.
 
 local bridge = mp.command_native({ 'expand-path', '~~/tools/chrome_cookie_bridge/publish_v13/mpv-cookie-bridge.exe' })
 local safe_cwd = mp.command_native({ 'normalize-path', mp.command_native({ 'expand-path', '~~/' }) })

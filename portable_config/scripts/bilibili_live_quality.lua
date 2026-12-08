@@ -40,8 +40,11 @@ local query_serial = 0
 local latest_formats = nil
 local AUTO_SELECTOR = 'bestvideo*+bestaudio/best'
 local auto_dvr_probe_abort = nil
-local auto_dvr_probe_key = nil
+local auto_dvr_decided = {} -- [source_url] = mp.get_time()，按房间 URL 维度去重，避免换源生成新 entry_id 触发二次探测/乒乓循环
+local AUTO_DVR_COOLDOWN = 600
 local AUTO_DVR_MINIMUM_WINDOW = 120
+local direct_fallback_attempted = false
+local last_failed_direct_url = nil
 
 local function shared_source()
     local data = mp.get_property_native('user-data/web_source/context')
@@ -78,7 +81,9 @@ end
 
 local function clear_source()
     if auto_dvr_probe_abort then abort_cmd(auto_dvr_probe_abort); auto_dvr_probe_abort = nil end
-    auto_dvr_probe_key = nil
+    auto_dvr_decided = {}
+    direct_fallback_attempted = false
+    last_failed_direct_url = nil
     source_url, source_kind, source_entry_id, latest_formats = nil, nil, nil, nil
     selected_format_id, selected_selector, selected_actual_id = nil, nil, nil
     selected_quality_name, selected_codec_name, selected_protocol_name, selected_route_host = nil, nil, nil, nil
@@ -115,7 +120,9 @@ local function remember_source()
         source_entry_id = playlist_entry_id
         if source_changed then
             if auto_dvr_probe_abort then abort_cmd(auto_dvr_probe_abort); auto_dvr_probe_abort = nil end
-            auto_dvr_probe_key = nil
+            if previous_url then auto_dvr_decided[previous_url] = nil end
+            direct_fallback_attempted = false
+            last_failed_direct_url = nil
             latest_formats = nil
             if discovered_url ~= pending_reload_url then
                 selected_live_codec, filter_codec, filter_quality = nil, nil, nil
@@ -409,32 +416,6 @@ end
 local function live_format_is_active(format)
     return selected_actual_id and selected_actual_id == format.format_id
         or (not selected_actual_id and selected_selector == format_selector(format))
-end
-
-local function live_route_items(row)
-    local items = {}
-    for index, format in ipairs(live_route_rows(row)) do
-        local protocol, host = live_route_protocol(format), live_route_host(format)
-        table.insert(items, {
-            title = protocol .. ' · ' .. host,
-            hint = '线路 ' .. tostring(index),
-            value = format_selector(format),
-            active = live_format_is_active(format),
-        })
-    end
-    return items
-end
-
-local function live_quality_items(groups, codec)
-    local items = {}
-    for _, row in ipairs(live_codec_rows(groups, codec)) do
-        table.insert(items, {
-            title = row.name,
-            hint = tostring(#row.routes) .. ' 条线路 · ▶',
-            items = live_route_items(row),
-        })
-    end
-    return items
 end
 
 local function bilibili_quality_rank(format, name)
@@ -842,10 +823,16 @@ local function playlist_index_by_id(id)
     end
 end
 
-local function abandon_pending_playlist_swap(message)
+local function abandon_pending_playlist_swap(message, restore_previous)
     local swap = pending_playlist_swap
     pending_playlist_swap = nil
     if not swap then return end
+    if restore_previous ~= false and swap.play_started and swap.old_entry_id ~= nil then
+        local old_index = playlist_index_by_id(swap.old_entry_id)
+        if old_index ~= nil then
+            pcall(mp.commandv, 'playlist-play-index', tostring(old_index))
+        end
+    end
     local appended_index = playlist_index_by_id(swap.appended_entry_id)
     if appended_index then pcall(mp.commandv, 'playlist-remove', tostring(appended_index)) end
     if message then mp.msg.warn('[web_quality] ' .. message) end
@@ -963,11 +950,18 @@ local function reload_with_selector(selector, automatic_route, automatic_protoco
         -- Reopening the webpage with that old ID fails, while this freshly
         -- queried signed stream URL is immediately playable.
         restore_ytdl_format = nil
+        last_failed_direct_url = direct_route.url
+        if not automatic_protocol then
+            direct_fallback_attempted = false
+            if source_url then auto_dvr_decided[source_url] = mp.get_time() end
+        end
         prepare_direct_live_route(direct_route)
         if automatic_protocol == 'HLS' then
             mp.osd_message('检测到直播时移，正在切换 HLS', 2)
         elseif automatic_protocol == 'FLV' then
             mp.osd_message('HLS 不支持直播回看，正在切换 FLV', 2)
+        elseif automatic_protocol == 'FALLBACK' then
+            mp.osd_message('所选直播线路不可用，正在回退到最高可用线路', 3)
         else
             mp.osd_message(selected_selector and '正在切换直播线路' or '正在切换为最高可用线路', 2)
         end
@@ -993,7 +987,7 @@ end
 
 local function automatic_dvr_key()
     if not source_url or source_url == '' then return nil end
-    return source_url .. '\31' .. tostring(source_entry_id or '')
+    return source_url
 end
 
 local function hls_dvr_window(manifest)
@@ -1052,8 +1046,10 @@ local function maybe_select_bilibili_dvr_hls()
     if source_kind ~= 'bilibili-live' or selected_format_id ~= nil then return end
 
     local key = automatic_dvr_key()
-    if not key or auto_dvr_probe_key == key then return end
-    auto_dvr_probe_key = key
+    if not key then return end
+    local decided_at = auto_dvr_decided[key]
+    if decided_at and (mp.get_time() - decided_at) < AUTO_DVR_COOLDOWN then return end
+    auto_dvr_decided[key] = mp.get_time()
 
     local function inspect_formats(formats)
         if type(formats) ~= 'table' then return end
@@ -1230,15 +1226,32 @@ mp.register_event('file-loaded', function()
     pending_reload_url = nil
     reload_start_seen = false
     reload_uses_direct_route = false
+    direct_fallback_attempted = false
+    last_failed_direct_url = nil
     maybe_select_bilibili_dvr_hls()
 end)
 mp.register_event('end-file', function()
     if query_abort then abort_cmd(query_abort); query_abort = nil end
     if query_timeout then query_timeout:kill(); query_timeout = nil end
     if reload_start_seen and (restore_ytdl_format ~= nil or reload_uses_direct_route) then
+        local was_direct = reload_uses_direct_route
+        local failed_url = last_failed_direct_url
         if restore_ytdl_format ~= nil then mp.set_property('ytdl-format', restore_ytdl_format) end
-        abandon_pending_playlist_swap()
+        abandon_pending_playlist_swap('画质/线路切换失败，恢复原条目', true)
         restore_ytdl_format, pending_reload_url, selected_format_id, selected_selector, selected_actual_id, expected_selector, reload_uses_direct_route = nil, nil, nil, nil, nil, nil, false
+        reload_start_seen = false
+        -- 手动选定的高阶直播直链失效时，自动尝试回退 1 次到最高可用线路（严格限 1 次，防循环）
+        if was_direct and source_kind == 'bilibili-live' and not direct_fallback_attempted and type(latest_formats) == 'table' then
+            local fallback_route = live_auto_format(latest_formats)
+            if fallback_route and fallback_route.url and fallback_route.url ~= failed_url then
+                direct_fallback_attempted = true
+                mp.add_timeout(0.05, function()
+                    reload_with_selector('__auto__', fallback_route, 'FALLBACK')
+                end)
+                return
+            end
+        end
+        return
     end
     reload_start_seen = false
     -- `end-file` is also emitted while yt-dlp is reopening the same stream.

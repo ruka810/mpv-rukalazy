@@ -10,7 +10,12 @@ local options = require 'mp.options'
 --   1. script-opts 里的 whisper_realtime-whisper_root
 --   2. 懒人包根目录下的 whisper
 --   3. 当前盘符根目录下的 whisper（例如 E:\whisper）
-local whisper_opts = { whisper_root = '' }
+local whisper_opts = {
+    whisper_root = '',
+    model = '',
+    device = 'auto',   -- auto | cuda | cpu
+    threads = 4,
+}
 options.read_options(whisper_opts, 'whisper_realtime')
 
 local function has_whisper_server(dir)
@@ -31,7 +36,10 @@ end
 
 local WHISPER_ROOT = resolve_whisper_root()
 local WHISPER_SERVER = WHISPER_ROOT .. '\\whisper-server.exe'
-local WHISPER_MODEL = WHISPER_ROOT .. '\\models\\ggml-large-v3-turbo-q5_0.bin'
+local WHISPER_MODEL = (whisper_opts.model and whisper_opts.model ~= '')
+    and whisper_opts.model
+    or (WHISPER_ROOT .. '\\models\\ggml-large-v3-turbo-q5_0.bin')
+local LIVE_MAX_EVENTS = 600
 local CURL = 'curl.exe'
 local PYTHON = mp.command_native({'expand-path', '~~/../python.exe'})
 local REQUEST_BRIDGE = mp.command_native({'expand-path', '~~/tools/whisper_memory_bridge.py'})
@@ -92,6 +100,14 @@ local state = {
     capture_job = nil,
     request_job = nil,
     subtitle_upload_job = nil,
+    translate_job = nil,
+    fallback_job = nil,
+    active_upload_files = {},
+    local_srt_path = nil,
+    cpu_fallback_used = false,
+    whisper_consecutive_failures = 0,
+    server_mode = 'cuda',
+    speed = 1.0,
     active_request_id = nil,
     request_serial = 0,
     generation = 0,
@@ -170,6 +186,17 @@ end
 local cancel_bridge_request
 local show_error_once
 
+local function cleanup_upload_files()
+    for path in pairs(state.active_upload_files) do
+        pcall(os.remove, path)
+    end
+    state.active_upload_files = {}
+    if state.local_srt_path then
+        pcall(os.remove, state.local_srt_path)
+        state.local_srt_path = nil
+    end
+end
+
 local function cancel_audio_jobs()
     if state.active_request_id and cancel_bridge_request then
         cancel_bridge_request(state.active_request_id)
@@ -178,6 +205,8 @@ local function cancel_audio_jobs()
     cancel_job('capture_job')
     cancel_job('request_job')
     cancel_job('subtitle_upload_job')
+    cancel_job('translate_job')
+    state.translation_busy = false
     state.busy = false
 end
 
@@ -200,12 +229,13 @@ end
 
 local function is_generated_track(track)
     if not track or track.type ~= 'sub' then return false end
-    -- 本脚本设置标题为 TRACK_PREFIX；但 mpv 用 URL 文件名(如 realtime.srt)覆盖显示标题，
-    -- 因此标题匹配不一定生效，必须同时按桥接服务的注入路径识别。
+    -- 本脚本设置标题为 TRACK_PREFIX；但 mpv 用 URL/文件名覆盖显示标题，
+    -- 因此必须同时按桥接服务路径或本地代理回退文件路径识别。
     local title = tostring(track.title or '')
     if title:sub(1, #TRACK_PREFIX) == TRACK_PREFIX then return true end
     local url = tostring(track['external-filename'] or '')
     if url:find('/subtitle/', 1, true) then return true end
+    if url:find('whisper_realtime_', 1, true) then return true end
     return false
 end
 
@@ -227,22 +257,23 @@ local function normalize_text(value)
     return trim(value):gsub('[\r\n]+', ' '):gsub('%s+', ' ')
 end
 
--- 文本比较用归一化：小写、去标点、去空白。同一句在相邻块里被两次识别时，
--- Whisper 的文本常带标点或前后缀差异（例如一块截成 "ちょっと待って、今行"，
--- 另一块识别成 "待って、今行くよ"），去掉噪声后才能正确归并为同一句。
+-- 文本比较用归一化：小写、去 ASCII 与常见中日文全角标点、去空白。
 local function comparable_text(value)
     local text = tostring(value or ''):lower()
-    text = text:gsub('%p', '')
-    text = text:gsub('%s+', '')
+    text = text:gsub('[%p%s]+', '')
+    for _, punct in ipairs({'，', '。', '！', '？', '、', '：', '；', '“', '”', '‘', '’', '（', '）', '【', '】', '《', '》', '…', '—', '・', '「', '」', '『', '』', '～', '〜'}) do
+        text = text:gsub(punct, '')
+    end
     return text
 end
 
--- 近似文本匹配：一方归一化后是另一方的子串（整句/片段重复）即视为同一句。
+-- 近似文本匹配：一方归一化后是另一方的子串即视为同一句（带最小长度保护，避免单字误吞整句）。
 local function text_similar(one, other)
     if one == other then return true end
     if #one == 0 or #other == 0 then return false end
     local short, long = one, other
     if #short > #long then short, long = long, short end
+    if #short < 4 then return false end
     return long:find(short, 1, true) ~= nil
 end
 
@@ -262,35 +293,31 @@ local function add_segment(segment, absolute_start, zh_origin)
     for index, old in ipairs(state.events) do
         local overlap = math.min(end_time, old.finish) - math.max(start_time, old.start)
         local same_text = comparable == old.comparable
-        -- 同一句原文在相邻重叠块里被重复识别（两次时间戳因模型上下文偏移）。
-        -- 完全同文本：重叠或紧邻都视为重复——若新片段显著扩展了时间覆盖则合并，
-        -- 否则直接丢弃（覆盖 Whisper 在块尾静音处重复上一句的“拖尾”现象）。
-        -- 合并时保持已建立的开始时间不变、只延伸结束时间：先加入的事件来自更早的块、
-        -- 位于句子中段，时间戳更可靠；不让后加入块的时间戳把字幕起点拉得更早。
         if same_text and (overlap > 0.05 or (start_time <= old.finish + 0.8 and end_time >= old.start - 0.8)) then
-            if end_time > old.finish + 0.15 or start_time < old.start - 0.15 then
-                local merged_text = text
-                if #old.text > #text then merged_text = old.text end
-                -- 归一化键保持旧值（合并去重的身份标识），文本取更完整的一句：
-                -- 屏幕上继续显示长文本，但缓存/泵选用稳定的键，避免同一句随识别
-                -- 增长而反复被当作"新句"重复翻译、浪费限流预算。
+            if end_time > old.finish + 0.15 or start_time < old.start - 0.15 or #text > #old.text then
+                local merged_text = #text > #old.text and text or old.text
+                local merged_norm = merged_text
+                local merged_comp = merged_text == old.text and old.comparable or comparable_text(merged_text)
                 state.events[index] = {
                     start = old.start,
                     finish = math.max(end_time, old.finish),
-                    text = merged_text, normalized = old.normalized, comparable = old.comparable,
+                    text = merged_text, normalized = merged_norm, comparable = merged_comp,
+                    serial = old.serial, rescued = old.rescued,
                     zh = old.zh,
                 }
             end
             return
         end
-        -- 近似文本（一方是另一方的片段/前后缀）：显著重叠时合并为一条。
+        -- 近似文本（一方是另一方的片段/前后缀）：显著重叠时合并为一条，同时更新 normalized 以避免译文截断。
         if overlap > 0.15 and text_similar(comparable, old.comparable) then
-            local merged_text = text
-            if #old.text > #text then merged_text = old.text end
+            local merged_text = #text > #old.text and text or old.text
+            local merged_norm = merged_text
+            local merged_comp = merged_text == old.text and old.comparable or comparable_text(merged_text)
             state.events[index] = {
                 start = old.start,
                 finish = math.max(end_time, old.finish),
-                text = merged_text, normalized = old.normalized, comparable = old.comparable,
+                text = merged_text, normalized = merged_norm, comparable = merged_comp,
+                serial = old.serial, rescued = old.rescued,
                 zh = old.zh,
             }
             return
@@ -306,10 +333,17 @@ local function add_segment(segment, absolute_start, zh_origin)
 end
 
 local function prune_events(reference_time)
-    -- 直播模式不清理过期字幕（关闭直播时才由 clear_events 统一清空），
-    -- 仅保持排序稳定；事件由 add_segment 去重，规模随语速线性增长。
+    -- 直播模式保留最近 LIVE_MAX_EVENTS 条历史，避免长时间直播导致 O(N²) 序列化与大包重传。
     if state.live_persist then
         table.sort(state.events, function(a, b) return a.start < b.start end)
+        local excess = #state.events - LIVE_MAX_EVENTS
+        if excess > 0 then
+            local trimmed = {}
+            for i = excess + 1, #state.events do
+                trimmed[#trimmed + 1] = state.events[i]
+            end
+            state.events = trimmed
+        end
         return
     end
     local kept = {}
@@ -340,9 +374,8 @@ local function build_srt(reference_time)
     local upper = reference_time + KEEP_AHEAD_SECONDS
     for _, event in ipairs(state.events) do
         local start_time, finish_time = event.start, event.finish
-        -- 迟到保底：本轮刚识别完、但结束时间已整体过期（识别耗时大于句长）的
-        -- 短句，把显示窗口平移/延长到当前时刻之后，避免被 mpv 直接丢弃。
-        if state.live_persist and not event.rescued
+        -- 迟到保底：直播模式或倍速播放(>1.25x)下刚识别完却已整体过期的短句，平移延长显示窗口。
+        if (state.live_persist or (state.speed or 1.0) > 1.25) and not event.rescued
             and event.serial == state.request_serial
             and finish_time < reference_time
             and finish_time > reference_time - LATE_CUE_RESCUE_WINDOW then
@@ -402,7 +435,7 @@ local function close_remote_sessions()
     if not endpoint then return end
     pcall(mp.command_native_async, {
         name = 'subprocess',
-        args = {CURL, '--silent', '--show-error', '--max-time', '2', '--request', 'DELETE', endpoint},
+        args = {CURL, '--noproxy', '*', '--silent', '--show-error', '--max-time', '2', '--request', 'DELETE', endpoint},
         capture_stdout = true,
         capture_stderr = true,
         capture_size = 64 * 1024,
@@ -415,7 +448,7 @@ local function clear_remote_subtitles()
     if not endpoint then return end
     pcall(mp.command_native_async, {
         name = 'subprocess',
-        args = {CURL, '--silent', '--show-error', '--max-time', '2', '--request', 'DELETE', endpoint},
+        args = {CURL, '--noproxy', '*', '--silent', '--show-error', '--max-time', '2', '--request', 'DELETE', endpoint},
         capture_stdout = true,
         capture_stderr = true,
         capture_size = 64 * 1024,
@@ -480,6 +513,35 @@ local function refresh_track(reference_time)
 
     state.refresh_token = state.refresh_token + 1
     local refresh_token = state.refresh_token
+
+    -- 当 mpv 挂载了全局 http-proxy（如 YouTube 经 proxy_router 走 Clash）时，
+    -- FFmpeg 通过 sub-add 读取 http://127.0.0.1 容易被代理拦截返回 502。
+    -- 此场景改用本地会话缓存文件原位 sub-reload（关闭/退出自动删除），无代理场景仍走纯内存 HTTP。
+    local active_http_proxy = trim(mp.get_property('http-proxy') or '')
+    if active_http_proxy ~= '' then
+        local cache_dir = mp.command_native({'expand-path', '~~/_cache'})
+        local srt_path = utils.join_path(cache_dir, string.format('whisper_realtime_%s.srt',
+            tostring(mp.get_property_number('pid') or os.time())))
+        local tmp_path = srt_path .. '.tmp'
+        local fh = io.open(tmp_path, 'wb')
+        if fh then
+            fh:write(srt)
+            fh:close()
+            os.remove(srt_path)
+            if os.rename(tmp_path, srt_path) then
+                state.local_srt_path = srt_path
+                local track_id = state.track_id
+                if not track_id or not track_present(track_id) then
+                    ensure_subtitle_track(srt_path, refresh_token)
+                elseif not pcall(mp.commandv, 'sub-reload', tostring(track_id)) then
+                    ensure_subtitle_track(srt_path, refresh_token)
+                end
+                return
+            end
+            pcall(os.remove, tmp_path)
+        end
+    end
+
     local endpoint = bridge_url('/subtitle')
     if not endpoint then
         state.last_srt = nil
@@ -502,9 +564,15 @@ local function refresh_track(reference_time)
             f:write(upload_payload)
             f:close()
             payload_file = candidate
+            state.active_upload_files[candidate] = true
             data_arg = '@' .. candidate
+        else
+            state.last_srt = nil
+            msg.error('[whisper_realtime] failed to write large subtitle payload temp file')
+            return
         end
     end
+    cancel_job('subtitle_upload_job')
     local job_id
     job_id = mp.command_native_async({
         name = 'subprocess',
@@ -516,7 +584,10 @@ local function refresh_track(reference_time)
         capture_size = CAPTURE_SIZE,
         playback_only = false,
     }, function(success, result, error_message)
-        if payload_file then os.remove(payload_file) end
+        if payload_file then
+            pcall(os.remove, payload_file)
+            state.active_upload_files[payload_file] = nil
+        end
         if state.subtitle_upload_job == job_id then state.subtitle_upload_job = nil end
         if not state.enabled or refresh_token ~= state.refresh_token then return end
         if not success or not result or result.status ~= 0 then
@@ -595,7 +666,8 @@ end
 
 -- 按顺序尝试端点翻译 key；endpoint_index 为其下标（从 1 起）。
 -- 单个端点返回无法解析的响应（如被反爬返回 HTML）时，自动切换下一个端点。
-local function do_translate(key, endpoint_index)
+local function do_translate(key, endpoint_index, file_gen)
+    file_gen = file_gen or state.file_generation
     state.translation_busy = true
     state.translation_last_sent = mp.get_time()
     local endpoint = TRANSLATE_ENDPOINTS[endpoint_index]
@@ -612,7 +684,9 @@ local function do_translate(key, endpoint_index)
         args[#args + 1] = proxy
     end
     args[#args + 1] = endpoint.url
-    mp.command_native_async({
+    cancel_job('translate_job')
+    local job_id
+    job_id = mp.command_native_async({
         name = 'subprocess',
         args = args,
         capture_stdout = true,
@@ -620,6 +694,11 @@ local function do_translate(key, endpoint_index)
         capture_size = 64 * 1024,
         playback_only = false,
     }, function(success, result, error_message)
+        if state.translate_job == job_id then state.translate_job = nil end
+        if file_gen ~= state.file_generation or not state.enabled then
+            state.translation_busy = false
+            return
+        end
         local stdout = result and result.stdout or ''
         if success and result and result.status == 0 then
             local data = utils.parse_json(stdout)
@@ -637,7 +716,7 @@ local function do_translate(key, endpoint_index)
         end
         -- 当前端点失败（进程错误 / 非零退出 / 返回不可解析响应）。若还有端点则回退。
         if endpoint_index < #TRANSLATE_ENDPOINTS then
-            do_translate(key, endpoint_index + 1)
+            do_translate(key, endpoint_index + 1, file_gen)
             return
         end
         state.translation_failed[key] = mp.get_time()
@@ -645,16 +724,15 @@ local function do_translate(key, endpoint_index)
         msg.error(string.format('[whisper_realtime] translate all endpoints failed: key=%q success=%s status=%s error=%s stdout=%s',
             key, tostring(success), tostring(result and result.status), tostring(error_message),
             trim(stdout):sub(1, 512)))
-        -- 全部端点点失败只进入冷却，不停止 Whisper；该句暂时退出泵选，
-        -- 冷却结束后泵转去翻其它句，避免同一失败句反复重试饿死其它待翻句。
         state.translation_retry_after = mp.get_time() + TRANSLATE_FAIL_COOLDOWN
     end)
+    state.translate_job = job_id
 end
 
 local function translate_text(key)
     if not key or key == '' or state.translation_cache[key] then return end
     state.translation_pending[key] = true
-    do_translate(key, 1)
+    do_translate(key, 1, state.file_generation)
 end
 
 -- 标记当前 events 中尚未翻译（不在缓存、未标记 pending）的原文。
@@ -746,8 +824,12 @@ local function source_info()
     if not source or source == '' then source = mp.get_property('path') end
     if not source or source == '' then return nil end
 
+    -- 用户显式关闭音轨（aid=no）时不强行抓取 0:a:0，静默暂停等待
+    if mp.get_property('aid') == 'no' then return nil, 'no-audio' end
+
     local aid = mp.get_property_number('aid', 0)
     local ff_index = nil
+    local external_audio_path = nil
     local audio = {id = aid, lang = '', title = '', channels = ''}
     for _, track in ipairs(current_track_list()) do
         if track.type == 'audio' and track.id == aid then
@@ -755,23 +837,25 @@ local function source_info()
             audio.lang = track.lang or track.language or ''
             audio.title = track.title or ''
             audio.channels = track['audio-channels'] or track.audio_channels or ''
+            if track.external == true and type(track['external-filename']) == 'string' and track['external-filename'] ~= '' then
+                external_audio_path = track['external-filename']
+            end
             break
         end
     end
     local context = web_context()
+    local resolved_path = external_audio_path or (context and context.url or source)
+    local resolved_map = external_audio_path and '0:a:0' or (ff_index and ('0:' .. tostring(ff_index)) or '0:a:0')
     return {
-        -- A web request is always re-resolved from its page URL.  mpv can
-        -- expose an EDL string or an expiring signed URL here after ytdl_hook.
-        path = context and context.url or source,
-        map = ff_index and ('0:' .. tostring(ff_index)) or '0:a:0',
+        -- A web request is always re-resolved from its page URL (unless an external local audio file is selected).
+        path = resolved_path,
+        map = resolved_map,
         seekable = mp.get_property_bool('seekable', true),
         audio = audio,
-        page_url = context and context.url or nil,
-        web_kind = context and context.kind or nil,
+        page_url = (not external_audio_path) and context and context.url or nil,
+        web_kind = (not external_audio_path) and context and context.kind or nil,
         context_key = web_context_key(context),
-        -- The configured proxy belongs to yt-dlp webpage resolution.  A local
-        -- file or direct media URL must not receive it through the bridge.
-        proxy = context and configured_proxy() or nil,
+        proxy = (not external_audio_path) and context and configured_proxy() or nil,
     }
 end
 
@@ -780,7 +864,7 @@ cancel_bridge_request = function(request_id)
     local payload = utils.format_json({request_id = request_id})
     pcall(mp.command_native_async, {
         name = 'subprocess',
-        args = {CURL, '--silent', '--show-error', '--max-time', '2', '--request', 'POST',
+        args = {CURL, '--noproxy', '*', '--silent', '--show-error', '--max-time', '2', '--request', 'POST',
             '--header', 'Content-Type: application/json', '--data-binary', payload,
             'http://127.0.0.1:' .. tostring(state.bridge_port) .. '/cancel'},
         capture_stdout = true,
@@ -811,7 +895,7 @@ local function request_args(info, start_time, request_id)
         live_overlap = LIVE_OVERLAP_SECONDS,
     }
     return {
-        CURL, '--silent', '--show-error', '--connect-timeout', '5', '--max-time', '180',
+        CURL, '--noproxy', '*', '--silent', '--show-error', '--connect-timeout', '5', '--max-time', '180',
         '--request', 'POST', '--header', 'Content-Type: application/json',
         '--data-binary', utils.format_json(payload),
         'http://127.0.0.1:' .. tostring(state.bridge_port) .. '/transcribe',
@@ -841,6 +925,9 @@ local function request_is_current(info, file_generation)
     if info.context_key ~= '' and web_context_key(web_context()) ~= info.context_key then return false end
     return mp.get_property_number('aid', 0) == tonumber(info.audio and info.audio.id or 0)
 end
+
+local trigger_cpu_fallback
+local tick
 
 local function send_audio(token, subtitle_start, live_anchor, info, actual_start)
     if token ~= state.generation or not state.enabled then return end
@@ -874,7 +961,24 @@ local function send_audio(token, subtitle_start, live_anchor, info, actual_start
         if type(response) == 'table' and response.ok == false then
             local detail = trim(response.error or '桥接服务返回错误')
             local stage = trim(response.stage or 'bridge')
+            if stage == 'cancelled' then
+                state.busy = false
+                return
+            end
             msg.error('[whisper_realtime] bridge ' .. stage .. ' error: ' .. detail)
+            if stage == 'whisper' then
+                state.whisper_consecutive_failures = state.whisper_consecutive_failures + 1
+                if state.whisper_consecutive_failures >= 2
+                    and (whisper_opts.device or 'auto'):lower() == 'auto'
+                    and not state.cpu_fallback_used
+                    and trigger_cpu_fallback then
+                    state.busy = false
+                    trigger_cpu_fallback('Whisper CUDA 推理异常/显存不足')
+                    return
+                end
+            else
+                state.whisper_consecutive_failures = 0
+            end
             show_error_once(bridge_error_message(info, stage))
             state.busy = false
             state.retry_after = mp.get_time() + 1.5
@@ -889,6 +993,7 @@ local function send_audio(token, subtitle_start, live_anchor, info, actual_start
             return
         end
         state.error_shown = false
+        state.whisper_consecutive_failures = 0
         state.retry_after = 0
         local is_live = response.is_live == true
         local live_persist = response.live_persist == true
@@ -896,31 +1001,28 @@ local function send_audio(token, subtitle_start, live_anchor, info, actual_start
         state.live_persist = live_persist
         local event_origin = subtitle_start
         if live_persist then
-            -- 持久采集会话：桥接服务回报“窗口末尾内容抵达直播边缘”的时刻
-            -- （桥接单调时钟）。用本次请求的收发时刻把两个时钟对齐，再通过
-            -- mpv 缓存边缘（playback-time + cache-duration）映射回 mpv 时间轴：
-            -- 该内容在 edge_wall 时位于边缘，mpv 将在缓存边缘到达它时播放。
+            -- 优先使用桥接端响应时刻测算的 edge_age，彻底免疫首次 yt-dlp / ffmpeg 启动耗时导致的早出偏移
             local current_now = now_time()
-            local t_sent = tonumber(sent_at)
-            local edge_wall = tonumber(response.edge_wall)
-            local t_recv = tonumber(response.t_recv)
+            local edge_age = tonumber(response.edge_age)
             local window_duration = tonumber(response.window_duration) or 0
-            if current_now and t_sent and edge_wall and t_recv and window_duration > 0 then
-                local edge_lua = t_sent + (edge_wall - t_recv)
-                local window_end_mpv = current_now + cache_duration() - (mp.get_time() - edge_lua)
+            if current_now and edge_age and window_duration > 0 then
+                local window_end_mpv = current_now + cache_duration() - edge_age
                 event_origin = window_end_mpv - window_duration
             else
-                event_origin = live_anchor + math.max(0, tonumber(response.capture_started_after) or 0)
+                local t_sent = tonumber(sent_at)
+                local edge_wall = tonumber(response.edge_wall)
+                local t_recv = tonumber(response.t_recv)
+                if current_now and t_sent and edge_wall and t_recv and window_duration > 0 then
+                    local edge_lua = t_sent + (edge_wall - t_recv)
+                    local window_end_mpv = current_now + cache_duration() - (mp.get_time() - edge_lua)
+                    event_origin = window_end_mpv - window_duration
+                else
+                    event_origin = live_anchor + math.max(0, tonumber(response.capture_started_after) or 0)
+                end
             end
         elseif vod_persist then
-            -- 顺序解码会话：桥接服务按帧偏移精确切出请求窗口，窗口首样本就是
-            -- 请求的媒体时刻，无需任何偏移修正（HTTP Range seek 在这些流上不可
-            -- 靠，正是改用整段顺序解码的原因）。
             event_origin = subtitle_start
         elseif is_live then
-            -- `live_anchor` points at mpv's cached live edge when the request
-            -- was sent.  The bridge reports its own resolve/capture delay so
-            -- newly opened HLS/FLV readers map back onto mpv's timeline.
             event_origin = live_anchor + math.max(0, tonumber(response.capture_started_after)
                 or tonumber(response.capture_offset) or 0)
         elseif not info.seekable then
@@ -933,8 +1035,6 @@ local function send_audio(token, subtitle_start, live_anchor, info, actual_start
                 mp.osd_message('网页音轨未匹配，Whisper 使用最佳可用音频', 4)
             end
         end
-        -- Whisper 每轮上报整窗识别语言：窗口判定为中文时，其中的句子
-        -- 全部标记 zh，翻译阶段直接跳过（目标语言就是 zh-CN）。
         local source_language = tostring(response.language or ''):lower()
         local zh_origin = source_language:sub(1, 2) == 'zh'
             or source_language:find('chin', 1, true) ~= nil
@@ -945,13 +1045,10 @@ local function send_audio(token, subtitle_start, live_anchor, info, actual_start
         local current = now_time() or event_origin
         refresh_track(current)
         if state.translate_enabled then
-            -- 新句刚入库立刻排队并泵送翻译，不等下一个 tick（省 0~0.25s）。
             queue_missing_translations()
             pump_translation()
         end
         if live_persist then
-            -- 会话内部按缓冲填充自动配速（每轮消耗 chunk-overlap 秒新音频），
-            -- Lua 侧无需步进游标，响应回来即可立刻发起下一轮。
             state.next_start = current
         elseif is_live then
             state.next_start = (now_time() or actual_start) + STEP_SECONDS
@@ -960,15 +1057,19 @@ local function send_audio(token, subtitle_start, live_anchor, info, actual_start
         end
         if info.page_url and info.web_kind then state.web_refresh_needed = false end
         state.busy = false
+        -- 倍速或高吞吐场景下不等下一个 0.25s tick，立刻尝试衔接下一窗
+        if state.enabled and tick then mp.add_timeout(0.01, tick) end
     end)
     state.request_job = job_id
 end
 
 local function capture_chunk(token, chunk_start)
-    local info = source_info()
+    local info, info_err = source_info()
     if not info then
         state.busy = false
-        show_error_once('当前媒体没有可用音频源')
+        if info_err ~= 'no-audio' then
+            show_error_once('当前媒体没有可用音频源')
+        end
         return
     end
 
@@ -983,7 +1084,7 @@ local function probe_server()
     if state.server_state ~= 'starting' or state.probe_job then return end
     state.probe_job = mp.command_native_async({
         name = 'subprocess',
-        args = {CURL, '--silent', '--show-error', '--fail', '--max-time', '1',
+        args = {CURL, '--noproxy', '*', '--silent', '--show-error', '--fail', '--max-time', '1',
             'http://127.0.0.1:' .. tostring(state.port) .. '/'},
         capture_stdout = true,
         capture_stderr = true,
@@ -995,12 +1096,14 @@ local function probe_server()
         if success and result and result.status == 0 then
             state.server_state = 'ready'
             state.error_shown = false
+            state.whisper_consecutive_failures = 0
             local current = now_time()
             if current then
                 state.next_start = math.max(0, current - PRE_ROLL_SECONDS)
                 state.last_time = current
             end
-            mp.osd_message('实时字幕已开启', 2)
+            local label = state.server_mode == 'cpu' and '实时字幕已开启（CPU 模式）' or '实时字幕已开启'
+            mp.osd_message(label, 2)
         end
     end)
 end
@@ -1008,18 +1111,46 @@ end
 local tick_timer
 local STARTUP_TIMEOUT_SECONDS = 30
 
+trigger_cpu_fallback = function(reason)
+    if not state.enabled or state.cpu_fallback_used or not state.bridge_port then return end
+    state.cpu_fallback_used = true
+    state.server_mode = 'cpu'
+    state.server_state = 'starting'
+    state.server_started_at = mp.get_time()
+    state.whisper_consecutive_failures = 0
+    cancel_job('probe_job')
+    cancel_job('fallback_job')
+    msg.warn('[whisper_realtime] triggering CPU fallback: ' .. tostring(reason))
+    mp.osd_message('Whisper CUDA 受限，已自动降级为 CPU 模式…', 4)
+    state.fallback_job = mp.command_native_async({
+        name = 'subprocess',
+        args = {CURL, '--noproxy', '*', '--silent', '--show-error', '--fail', '--max-time', '5',
+            '--request', 'POST', 'http://127.0.0.1:' .. tostring(state.bridge_port) .. '/server/fallback-cpu'},
+        capture_stdout = true,
+        capture_stderr = true,
+        capture_size = 64 * 1024,
+        playback_only = false,
+    }, function(success, result)
+        state.fallback_job = nil
+        if not state.enabled then return end
+        if not success or not result or result.status ~= 0 then
+            state.server_state = 'stopped'
+            show_error_once('Whisper CPU 降级启动失败')
+        end
+    end)
+end
+
 local function probe_bridge()
     if state.bridge_state ~= 'starting' or state.bridge_probe_job then return end
     if state.bridge_started_at and (mp.get_time() - state.bridge_started_at) > STARTUP_TIMEOUT_SECONDS then
         state.bridge_state = 'stopped'
-        kill_server_pid(state.bridge_pid)
-        state.bridge_pid = nil
+        cancel_job('bridge_job')
         show_error_once('Whisper 内存桥接服务启动超时（端口可能被占用）')
         return
     end
     state.bridge_probe_job = mp.command_native_async({
         name = 'subprocess',
-        args = {CURL, '--silent', '--show-error', '--fail', '--max-time', '1',
+        args = {CURL, '--noproxy', '*', '--silent', '--show-error', '--fail', '--max-time', '1',
             'http://127.0.0.1:' .. tostring(state.bridge_port) .. '/health'},
         capture_stdout = true,
         capture_stderr = true,
@@ -1030,101 +1161,125 @@ local function probe_bridge()
         if not state.enabled or state.bridge_state ~= 'starting' then return end
         if success and result and result.status == 0 then
             state.bridge_state = 'ready'
+            local health = utils.parse_json(result.stdout or '')
+            local srv = type(health) == 'table' and type(health.server) == 'table' and health.server or nil
+            if srv then
+                state.server_mode = tostring(srv.mode or state.server_mode)
+                if srv.managed and srv.alive == false and (whisper_opts.device or 'auto'):lower() == 'auto' and not state.cpu_fallback_used then
+                    trigger_cpu_fallback('whisper-server CUDA exited during boot')
+                end
+            end
         end
     end)
 end
 
-local function powershell_quote(value)
-    return "'" .. tostring(value):gsub("'", "''") .. "'"
+local function detect_heavy_gpu_pipeline()
+    local hits = {}
+    local vf = mp.get_property_native('vf')
+    if type(vf) == 'table' then
+        for _, item in ipairs(vf) do
+            if type(item) == 'table' and item.enabled ~= false then
+                local raw = tostring(item.name or '') .. ' ' .. utils.format_json(item.params or {})
+                local low = raw:lower()
+                if (low:find('vapoursynth', 1, true) or low:find('.vpy', 1, true))
+                    and not low:find('mvt', 1, true) then
+                    for _, pat in ipairs({'rife', 'drba', 'uai', 'artcnn', '_nv', '_dml', '_trt'}) do
+                        if low:find(pat, 1, true) then
+                            hits[#hits + 1] = 'VapourSynth GPU 滤镜'
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local shaders = mp.get_property_native('glsl-shaders')
+    if type(shaders) == 'table' then
+        for _, shader in ipairs(shaders) do
+            local low = tostring(shader or ''):lower()
+            if not low:find('qcom_sgeds', 1, true) and not low:find('adaptive_sharpen', 1, true) then
+                for _, pat in ipairs({'artcnn', 'fsrcnnx', 'nnedi3', 'anime4k', 'k7_modernanime', 'esrgan', 'ravui', 'cunny'}) do
+                    if low:find(pat, 1, true) then
+                        hits[#hits + 1] = '重型超分着色器'
+                        break
+                    end
+                end
+            end
+        end
+    end
+    if #hits == 0 then return nil end
+    local unique, out = {}, {}
+    for _, h in ipairs(hits) do
+        if not unique[h] then unique[h] = true; out[#out + 1] = h end
+    end
+    return table.concat(out, ' + ')
 end
 
-local function start_bridge()
-    -- 使用 20800-21799 高位安全端口区间，避开 Windows 常见系统保留端口段
+local function start_bridge_and_server()
+    -- 直接启动 whisper_memory_bridge.py，并由其在 Win32 Job Object + 父进程看门狗内统一托管 whisper-server.exe；
+    -- 彻底消除 2 次 PowerShell Start-Process 冷启动、PID 启动窗口竞态与 mpv 强杀时的显存泄漏。
     state.bridge_port = 20800 + math.random(0, 999)
-    state.bridge_state = 'launching'
+    state.port = 20000 + math.random(0, 799)
+    state.bridge_state = 'starting'
+    state.server_state = 'starting'
     state.bridge_started_at = mp.get_time()
+    state.server_started_at = mp.get_time()
+    state.cpu_fallback_used = ((whisper_opts.device or 'auto'):lower() == 'cpu')
+    state.server_mode = state.cpu_fallback_used and 'cpu' or 'cuda'
+    state.whisper_consecutive_failures = 0
+
     local token = state.generation
-    local bridge_args = {REQUEST_BRIDGE, '--serve', '--port', tostring(state.bridge_port)}
-    local quoted_args = {}
-    for _, value in ipairs(bridge_args) do quoted_args[#quoted_args + 1] = powershell_quote(value) end
-    local command = '$p = Start-Process -FilePath ' .. powershell_quote(PYTHON)
-        .. ' -ArgumentList @(' .. table.concat(quoted_args, ',')
-        .. ') -WorkingDirectory ' .. powershell_quote(mp.command_native({'expand-path', '~~/tools'}))
-        .. ' -WindowStyle Hidden -PassThru; [Console]::Out.Write($p.Id)'
+    local mpv_pid = tostring(mp.get_property_number('pid', 0) or 0)
+    local device_opt = (whisper_opts.device or 'auto'):lower()
+    local threads_opt = tostring(math.max(1, tonumber(whisper_opts.threads) or 4))
+
     state.bridge_job = mp.command_native_async({
         name = 'subprocess',
-        args = {'powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', command},
-        capture_stdout = true,
+        args = {
+            PYTHON, REQUEST_BRIDGE,
+            '--serve',
+            '--port', tostring(state.bridge_port),
+            '--parent-pid', mpv_pid,
+            '--whisper-exe', WHISPER_SERVER,
+            '--whisper-model', WHISPER_MODEL,
+            '--whisper-port', tostring(state.port),
+            '--whisper-device', device_opt,
+            '--whisper-threads', threads_opt,
+        },
+        capture_stdout = false,
         capture_stderr = true,
         capture_size = 64 * 1024,
         playback_only = false,
     }, function(success, result)
         state.bridge_job = nil
-        local pid = result and tonumber(trim(result.stdout)) or nil
-        if token ~= state.generation or not state.enabled then
-            kill_server_pid(pid)
-            return
+        if token ~= state.generation or not state.enabled then return end
+        state.bridge_state = 'stopped'
+        state.server_state = 'stopped'
+        local detail = trim(result and result.stderr or '')
+        if detail ~= '' then
+            msg.error('[whisper_realtime] bridge exited unexpectedly: ' .. detail:sub(1, 512))
         end
-        if success and result and result.status == 0 and pid then
-            state.bridge_pid = pid
-            state.bridge_state = 'starting'
-            state.bridge_started_at = mp.get_time()
-        else
-            state.bridge_state = 'stopped'
-            show_error_once('Whisper 内存桥接服务无法启动')
-        end
+        show_error_once('Whisper 服务意外退出，请按 Q 重新开启')
     end)
 end
 
-local function start_server()
-    -- 18000-18799 落在 Windows 系统端口排除区间（见 netsh excludedportrange），bind 会失败；
-    -- 改用 20000-20799 安全区间，避免 whisper-server 启动即退出的问题。
-    state.port = 20000 + math.random(0, 799)
-    state.server_state = 'launching'
-    state.server_started_at = mp.get_time()
-    local token = state.generation
-    local server_args = {
-        '-m', WHISPER_MODEL,
-        '--host', '127.0.0.1',
-        '--port', tostring(state.port),
-        '-l', 'auto',
-    }
-    local quoted_args = {}
-    for _, value in ipairs(server_args) do quoted_args[#quoted_args + 1] = powershell_quote(value) end
-    local command = '$p = Start-Process -FilePath ' .. powershell_quote(WHISPER_SERVER)
-        .. ' -ArgumentList @(' .. table.concat(quoted_args, ',')
-        .. ') -WorkingDirectory ' .. powershell_quote(mp.command_native({'expand-path', '~~/tools'}))
-        .. ' -WindowStyle Hidden -PassThru; [Console]::Out.Write($p.Id)'
-    state.server_job = mp.command_native_async({
-        name = 'subprocess',
-        args = {'powershell.exe', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', command},
-        capture_stdout = true,
-        capture_stderr = true,
-        capture_size = 64 * 1024,
-        playback_only = false,
-    }, function(success, result, error_message)
-        state.server_job = nil
-        local pid = result and tonumber(trim(result.stdout)) or nil
-        if token ~= state.generation or not state.enabled then
-            kill_server_pid(pid)
-            return
-        end
-        if success and result and result.status == 0 and pid then
-            state.server_pid = pid
-            state.server_state = 'starting'
-            state.server_started_at = mp.get_time()
-        else
-            state.server_state = 'stopped'
-            show_error_once('Whisper CUDA 服务无法启动')
-        end
-    end)
+local function events_cover_time(target)
+    if type(target) ~= 'number' or #state.events == 0 then return false end
+    local min_s, max_f = math.huge, -math.huge
+    for _, ev in ipairs(state.events) do
+        if ev.start < min_s then min_s = ev.start end
+        if ev.finish > max_f then max_f = ev.finish end
+    end
+    return target >= (min_s - 2.0) and target <= (max_f + 2.0)
 end
 
 local function reset_timeline(reason, clear_track, refresh_web)
     state.generation = state.generation + 1
     cancel_audio_jobs()
-    clear_events()
+    state.translation_pending = {}
+    state.translation_failed = {}
     if clear_track then
+        clear_events()
         state.refresh_token = state.refresh_token + 1
         remove_generated_tracks()
     end
@@ -1145,45 +1300,39 @@ local function restore_secondary_track_state()
     if state.previous_secondary_pos ~= nil then
         pcall(mp.set_property, 'secondary-sub-pos', tostring(state.previous_secondary_pos))
     end
-    -- 若 Whisper 轨以主字幕身份在用，关闭时恢复用户原本的主字幕选择。
     if state.track_mode == 'primary' then
         if state.previous_sid then
             pcall(mp.set_property, 'sid', state.previous_sid)
         end
     end
-    -- 两种模式都可能强制打开了 sub-visibility，统一恢复用户原值。
     pcall(mp.set_property_bool, 'sub-visibility', state.previous_sub_visibility)
     state.track_mode = nil
 end
 
-local function stop_server()
+local function stop_bridge_and_server()
     cancel_job('probe_job')
-    cancel_job('server_job')
-    kill_server_pid(state.server_pid)
-    state.server_pid = nil
-    state.server_state = 'stopped'
-    state.port = nil
-end
-
-local function stop_bridge()
+    cancel_job('fallback_job')
     cancel_job('bridge_probe_job')
     cancel_job('bridge_job')
-    kill_server_pid(state.bridge_pid)
+    state.server_pid = nil
     state.bridge_pid = nil
+    state.server_state = 'stopped'
     state.bridge_state = 'stopped'
+    state.port = nil
     state.bridge_port = nil
 end
 
 local function disable()
     if not state.enabled then return end
     state.enabled = false
+    mp.set_property_bool('user-data/whisper_realtime/enabled', false)
     if tick_timer then tick_timer:kill() end
     state.generation = state.generation + 1
     cancel_audio_jobs()
     close_remote_sessions()
     clear_remote_subtitles()
-    stop_server()
-    stop_bridge()
+    stop_bridge_and_server()
+    cleanup_upload_files()
     state.refresh_token = state.refresh_token + 1
     remove_generated_tracks()
     clear_events()
@@ -1195,6 +1344,9 @@ local function disable()
     state.seek_hold_until = 0
     state.live_persist = false
     state.translation_cache = {}
+    state.translation_pending = {}
+    state.translation_failed = {}
+    state.translation_busy = false
     state.web_refresh_needed = false
     state.web_context_key = nil
     mp.osd_message('实时字幕已关闭', 2)
@@ -1208,28 +1360,31 @@ local function enable()
         return
     end
     if not file_exists('C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe') and not file_exists('C:\\Windows\\System32\\ffmpeg.exe') then
-        -- PATH may still provide ffmpeg; the first capture will report a clear error.
         msg.warn('[whisper_realtime] ffmpeg was not found at the common Windows paths')
     end
 
     state.enabled = true
+    mp.set_property_bool('user-data/whisper_realtime/enabled', true)
     state.error_shown = false
+    state.speed = mp.get_property_number('speed', 1.0) or 1.0
     state.previous_secondary_sid = mp.get_property('secondary-sid')
     state.previous_secondary_visibility = mp.get_property_bool('secondary-sub-visibility', true)
     state.previous_secondary_pos = mp.get_property_number('secondary-sub-pos', 0)
     state.previous_sid = mp.get_property('sid')
     state.previous_sub_visibility = mp.get_property_bool('sub-visibility', true)
-    -- The generated SRT normally lives on the secondary subtitle track; when
-    -- the user has no primary subtitle though, mpv won't render a lone secondary
-    -- track, so ensure_subtitle_track switches it to the primary track instead.
-    -- Place it at the bottom of the video for this session and restore the
-    -- user's value when Q is turned off.
     pcall(mp.set_property, 'secondary-sub-pos', '100')
     reset_timeline('enable', true, true)
-    start_bridge()
-    start_server()
+    start_bridge_and_server()
     if tick_timer then tick_timer:resume() end
-    mp.osd_message('正在启动 Whisper CUDA 实时字幕...', 3)
+
+    local heavy_gpu = (whisper_opts.device or 'auto'):lower() ~= 'cpu' and detect_heavy_gpu_pipeline() or nil
+    if heavy_gpu then
+        mp.osd_message('正在启动 Whisper 实时字幕…（检测到 ' .. heavy_gpu .. '，显存不足时将自动降级 CPU）', 5)
+    elseif state.server_mode == 'cpu' then
+        mp.osd_message('正在启动 Whisper CPU 实时字幕...', 3)
+    else
+        mp.osd_message('正在启动 Whisper CUDA 实时字幕...', 3)
+    end
 end
 
 local function toggle()
@@ -1245,15 +1400,18 @@ end
 
 local function on_playback_time(_, value)
     if not state.enabled or type(value) ~= 'number' then return end
-    if state.last_time and math.abs(value - state.last_time) > JUMP_THRESHOLD_SECONDS then
+    local threshold = JUMP_THRESHOLD_SECONDS * math.max(1.0, state.speed or 1.0)
+    if state.last_time and math.abs(value - state.last_time) > threshold then
         if state.live_persist then
-            -- 直播内的跳变来自 seek / 同步到直播边缘：锚点经缓存边缘
-            -- 自校准，无需重置，保住已积累的字幕历史。
             state.last_time = value
             state.seek_hold_until = mp.get_time() + 0.3
         else
-            reset_timeline('playback jump', true, true)
-            state.seek_hold_until = mp.get_time() + 0.3
+            -- 普通跳转绝不强制刷新 Web VodSession（refresh_web=false），保留已解码内存缓冲；
+            -- 若落点仍在已覆盖字幕区间内（如短回退重读），连现有字幕轨也一并保留。
+            local keep_cached = events_cover_time(value)
+            reset_timeline('playback jump', not keep_cached, false)
+            state.last_time = value
+            state.seek_hold_until = mp.get_time() + 0.25
         end
     else
         state.last_time = value
@@ -1262,12 +1420,19 @@ end
 
 local function on_pause(_, value)
     local paused = value == true
-    if paused and not state.paused then state.pause_since = os.clock() end
-    if not paused and state.paused and state.pause_since and os.clock() - state.pause_since > JUMP_THRESHOLD_SECONDS then
-        -- 直播模式暂停恢复不清空字幕历史：锚点经缓存边缘自校准，
-        -- 历史保留到关闭直播（切换文件 / 关闭 Q）才清理。
+    if not state.enabled then
+        state.paused = paused
+        state.pause_since = nil
+        return
+    end
+    local now = mp.get_time()
+    if paused and not state.paused then state.pause_since = now end
+    if not paused and state.paused and state.pause_since and (now - state.pause_since) > JUMP_THRESHOLD_SECONDS then
         if not state.live_persist then
-            reset_timeline('long pause resume', true, true)
+            local current = now_time()
+            local keep_cached = events_cover_time(current)
+            -- 暂停恢复绝不销毁 Web VodSession（refresh_web=false）
+            reset_timeline('long pause resume', not keep_cached, false)
         end
     end
     state.paused = paused
@@ -1276,12 +1441,19 @@ end
 
 local function on_buffering(_, value)
     local buffering = value == true
-    if buffering and not state.buffering then state.buffering_since = os.clock() end
+    if not state.enabled then
+        state.buffering = buffering
+        state.buffering_since = nil
+        return
+    end
+    local now = mp.get_time()
+    if buffering and not state.buffering then state.buffering_since = now end
     if not buffering and state.buffering and state.buffering_since
-        and os.clock() - state.buffering_since > 0.75 then
-        -- 直播模式瞬时缓存停顿（如同步到边缘后的补缓冲）不清空字幕历史。
+        and (now - state.buffering_since) > 0.75 then
         if not state.live_persist then
-            reset_timeline('cache resume', true, true)
+            local current = now_time()
+            local keep_cached = events_cover_time(current)
+            reset_timeline('cache resume', not keep_cached, false)
         end
     end
     state.buffering = buffering
@@ -1296,18 +1468,23 @@ local function on_cache_buffering(_, value)
     end
 end
 
+local function on_speed(_, value)
+    if type(value) == 'number' and value > 0 then
+        state.speed = value
+    end
+end
+
 local function on_seek()
     if not state.enabled then return end
     if state.live_persist then
-        -- 直播下 seek（含 F5 同步到边缘）不清空字幕：锚点自校准，
-        -- 历史保留到关闭直播；拖回进度条时旧字幕照常显示。
         state.seek_hold_until = mp.get_time() + 0.3
         return
     end
-    -- Subtitle work is invalidated only.  It never sends an mpv seek or
-    -- touches cache/pause state, so the user's exact seek remains intact.
-    reset_timeline('seek event', true, true)
-    state.seek_hold_until = mp.get_time() + 0.3
+    -- 仅中止在途抓取并等待 playback-time 稳定到目标帧，不销毁 Web VodSession。
+    state.generation = state.generation + 1
+    cancel_audio_jobs()
+    state.next_start = nil
+    state.seek_hold_until = mp.get_time() + 0.25
 end
 
 local function on_file_loaded()
@@ -1318,6 +1495,8 @@ local function on_start_file()
     state.file_generation = state.file_generation + 1
     state.live_persist = false
     state.translation_cache = {}
+    state.translation_pending = {}
+    state.translation_failed = {}
     if state.enabled then
         close_remote_sessions()
         reset_timeline('start file', true, true)
@@ -1333,7 +1512,10 @@ local function on_end_file()
 end
 
 local function on_audio_track_change()
-    if state.enabled then reset_timeline('audio track changed', true, true) end
+    if state.enabled then
+        close_remote_sessions()
+        reset_timeline('audio track changed', true, true)
+    end
 end
 
 local function on_web_context(_, context)
@@ -1343,7 +1525,7 @@ local function on_web_context(_, context)
     if state.enabled then reset_timeline('web source context changed', true, true) end
 end
 
-local function tick()
+tick = function()
     if not state.enabled then return end
     if state.translate_enabled then
         queue_missing_translations()
@@ -1352,15 +1534,16 @@ local function tick()
     if state.bridge_state == 'starting' then probe_bridge() end
     if state.server_state == 'starting' then
         if state.server_started_at and (mp.get_time() - state.server_started_at) > STARTUP_TIMEOUT_SECONDS then
+            if (whisper_opts.device or 'auto'):lower() == 'auto' and not state.cpu_fallback_used and state.bridge_state == 'ready' then
+                trigger_cpu_fallback('Whisper CUDA 启动超时')
+                return
+            end
             state.server_state = 'stopped'
-            kill_server_pid(state.server_pid)
-            state.server_pid = nil
-            show_error_once('Whisper CUDA 服务启动超时（请检查端口或显存）')
+            show_error_once('Whisper 服务启动超时（请检查端口或显存）')
             return
         end
-        probe_server()
+        if state.bridge_state == 'ready' then probe_server() end
     end
-    if state.bridge_state == 'launching' or state.server_state == 'launching' then return end
     if state.bridge_state ~= 'ready' or state.server_state ~= 'ready' then return end
     if state.busy or state.paused or state.buffering then return end
     if mp.get_time() < state.retry_after then return end
@@ -1369,12 +1552,12 @@ local function tick()
     local current = now_time()
     if not current then return end
     if not state.next_start then state.next_start = math.max(0, current - PRE_ROLL_SECONDS) end
-    if current - state.next_start > STEP_SECONDS * 1.5 then
+    local catchup_gap = STEP_SECONDS * 1.5 * math.max(1.0, state.speed or 1.0)
+    if current - state.next_start > catchup_gap then
         state.next_start = math.max(0, current - PRE_ROLL_SECONDS)
     end
-    -- 点播预取上限：窗口游标领先播放过多时本轮不发请求，等播放推进。
-    -- 直播持久会话由缓冲填充自动配速，不受此限制。
-    if not state.live_persist and state.next_start - current > VOD_AHEAD_SECONDS then
+    local ahead_limit = VOD_AHEAD_SECONDS * math.max(1.0, state.speed or 1.0)
+    if not state.live_persist and state.next_start - current > ahead_limit then
         return
     end
 
@@ -1385,13 +1568,15 @@ local function tick()
 end
 
 math.randomseed(os.time() + math.floor((mp.get_time() or 0) * 1000))
+mp.set_property_bool('user-data/whisper_realtime/enabled', false)
 mp.add_key_binding(nil, 'toggle', toggle)
 mp.add_key_binding(nil, 'translate', toggle_translate)
 mp.observe_property('playback-time', 'number', on_playback_time)
 mp.observe_property('pause', 'bool', on_pause)
 mp.observe_property('paused-for-cache', 'bool', on_buffering)
 mp.observe_property('cache-buffering-state', 'number', on_cache_buffering)
-mp.observe_property('aid', 'number', on_audio_track_change)
+mp.observe_property('speed', 'number', on_speed)
+mp.observe_property('aid', 'string', on_audio_track_change)
 mp.observe_property('user-data/web_source/context', 'native', on_web_context)
 mp.register_event('seek', on_seek)
 mp.register_event('start-file', on_start_file)

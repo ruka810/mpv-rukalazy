@@ -67,12 +67,16 @@ $ArchivePath = Join-Path $OutDir $ArchiveName
 $AlwaysExcludeRegex = @(
     '^(\.git|\.githooks|\.trae|\.vscode|\.screenshots|_backup|_release)\\',
     '\\__pycache__\\',
+    '\\(\.devcontainer|\.github)\\',
     '\.(engine|engine\.cache|log|tmp|pdb|pem|crx|bak|orig|rej|pptx|pyc|pyo)$',
+    'tsconfig\.tsbuildinfo$',
     '^portable_config\\(_cache|cache|watch_later)\\',
-    '^portable_config\\(saved-props\.json|live-favorites\.json|sub_color_presets\.json|sub_outline_color_presets\.json|bilibili_danmaku_state\.conf)$',
+    '^portable_config\\(saved-props\.json|live-favorites\.json|sub_color_presets\.json|sub_outline_color_presets\.json|bilibili_danmaku_state\.conf|playlist_temp\.mpl)$',
     '^portable_config\\scripts\\bilibili_danmaku_state\.conf$',
     '^portable_config\\tools\\.*\.lock$',
-    '^portable_config\\tools\\chrome_cookie_bridge\\(host\\(bin|obj)\\|com\.mpv_lazy\.cookie_bridge\.json$|bgutil-1\.3\.1\.zip$)',
+    '^portable_config\\.*\.(zip|7z|rar)$',
+    'cookies?\.(txt|json)$',
+    '^portable_config\\tools\\chrome_cookie_bridge\\(host\\(bin|obj)\\|com\.mpv_lazy\.cookie_bridge\.json$)',
     '^test_speech\.mp4$'
 )
 

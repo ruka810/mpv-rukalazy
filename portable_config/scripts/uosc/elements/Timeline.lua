@@ -46,7 +46,9 @@ function Timeline:init()
 end
 
 function Timeline:get_visibility()
+	-- [RUKALAZY START: clean-mode]
 	if state.clean_mode then return 0 end
+	-- [RUKALAZY END: clean-mode]
 	return math.max(Elements:maybe('controls', 'get_visibility') or 0, Element.get_visibility(self))
 end
 
@@ -135,12 +137,14 @@ end
 function Timeline:set_from_cursor()
 	if state.time and state.duration then
 		local target = self:get_time_at_x(cursor.x)
+		-- [RUKALAZY START: live-timeline-seek]
 		local source_kind = mp.get_property('user-data/web_source/kind', '')
 		if source_kind == 'bilibili-live' or source_kind == 'youtube-live' then
 			mp.commandv('script-message-to', 'live_refresh', 'timeline-seek', tostring(target))
 		else
 			mp.commandv('seek', target, 'absolute+exact')
 		end
+		-- [RUKALAZY END: live-timeline-seek]
 	end
 end
 

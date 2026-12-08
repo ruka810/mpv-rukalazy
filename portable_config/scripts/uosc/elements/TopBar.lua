@@ -68,6 +68,7 @@ function TopBar:set_ontop_mode(mode)
 	self:apply_ontop_mode()
 end
 
+-- [RUKALAZY START: clean-mode-toggle]
 -- 纯净模式：隐藏控制条/时间轴/音量条等 UI，只保留左上角标题提示；可正常键盘操作，
 -- 并通过右上角保留下来的纯净模式按钮再次点击退出。
 function TopBar:toggle_clean_mode()
@@ -77,12 +78,12 @@ function TopBar:toggle_clean_mode()
 	if self.clean_mode then
 		if Menu:is_open() then Menu:close() end
 		Elements:maybe('time', 'end_edit')
-		Elements:maybe('time', 'end_danmaku', {preserve_draft = true})
 		mp.osd_message('已进入纯净模式', 1.5)
 	else
 		mp.osd_message('已退出纯净模式', 1.5)
 	end
 	self:update_dimensions()
+-- [RUKALAZY END: clean-mode-toggle]
 	request_render()
 end
 

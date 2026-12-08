@@ -8,7 +8,7 @@ if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Bridge executabl
 $manifest = Join-Path $PSScriptRoot 'com.mpv_lazy.cookie_bridge.json'
 @{
     name = 'com.mpv_lazy.cookie_bridge'
-    description = 'mpv Chrome Cookie Bridge (in-memory only)'
+    description = 'mpv Chrome Cookie Bridge (in-memory primary with session-scoped fallback)'
     path = $exe
     type = 'stdio'
     allowed_origins = @("chrome-extension://$ExtensionId/")

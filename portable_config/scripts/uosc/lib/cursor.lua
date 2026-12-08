@@ -18,17 +18,6 @@ local cursor = {
 		wheel_up = {},
 		move = {},
 	},
-	-- Capture handlers run before hit zones. Returning true consumes the event,
-	-- which is useful for modal text inputs that need to dismiss safely.
-	pre_handlers = {
-		primary_down = {},
-		primary_up = {},
-		secondary_down = {},
-		secondary_up = {},
-		wheel_down = {},
-		wheel_up = {},
-		move = {},
-	},
 	first_real_mouse_move_received = false,
 	history = CircularBuffer:new(10),
 	autohide_fs_only = nil,
@@ -165,51 +154,16 @@ function cursor:once(event, callback)
 	return self:on(event, callback_wrap)
 end
 
--- Binds a cursor capture handler. Return true to consume the event before a
--- zone or regular global handler can act on it.
----@param event string
----@param callback CursorEventHandler
----@return fun() disposer Unbinds the event.
-function cursor:on_pre(event, callback)
-	if self.pre_handlers[event] and not itable_index_of(self.pre_handlers[event], callback) then
-		self.pre_handlers[event][#self.pre_handlers[event] + 1] = callback
-		self:decide_keybinds()
-	end
-	return function() self:off_pre(event, callback) end
-end
-
----@param event string
----@param callback CursorEventHandler
-function cursor:off_pre(event, callback)
-	if self.pre_handlers[event] then
-		local index = itable_index_of(self.pre_handlers[event], callback)
-		if index then
-			table.remove(self.pre_handlers[event], index)
-			self:decide_keybinds()
-		end
-	end
-end
-
 -- Trigger the event.
 ---@param event string
 ---@param shortcut? Shortcut
 function cursor:trigger(event, shortcut)
 	local forward, zone_handled = true, false
-	local consumed = false
-
-	-- Let modal listeners stop an interaction before it reaches an underlying
-	-- control. This also prevents the matching mouse-up from becoming a click.
-	for _, callback in ipairs(self.pre_handlers[event] or {}) do
-		if callback(shortcut) then
-			consumed, forward, zone_handled = true, false, true
-			break
-		end
-	end
 
 	-- Call raw event handlers.
-	local zone = not consumed and self:find_zone(event)
+	local zone = self:find_zone(event)
 	local callbacks = self.handlers[event]
-	if not consumed and (zone or #callbacks > 0) then
+	if zone or #callbacks > 0 then
 		forward = false
 		if zone and shortcut then
 			zone.handler(shortcut)
@@ -221,7 +175,7 @@ function cursor:trigger(event, shortcut)
 	if event ~= 'move' then
 		-- Call compound/parent (click) event handlers if both start and end events are within `parent_zone.hitbox`.
 		local meta = self.event_meta[event]
-		if meta and not consumed then
+		if meta then
 			-- Trigger compound event
 			local parent_zone = self:find_zone(meta.trigger_event)
 			if parent_zone then
@@ -278,12 +232,6 @@ function cursor:decide_keybinds()
 
 	-- Check global events.
 	for name, handlers in pairs(self.handlers) do
-		local binding = self.event_binding_map[name]
-		if binding then
-			new_levels[binding] = math.max(new_levels[binding], #handlers > 0 and 1 or 0)
-		end
-	end
-	for name, handlers in pairs(self.pre_handlers) do
 		local binding = self.event_binding_map[name]
 		if binding then
 			new_levels[binding] = math.max(new_levels[binding], #handlers > 0 and 1 or 0)

@@ -56,9 +56,13 @@ portable_config/saved-props.json
 portable_config/live-favorites.json
 portable_config/sub_color_presets.json
 portable_config/sub_outline_color_presets.json
+portable_config/playlist_temp.mpl
 portable_config/tools/*.lock
 portable_config/bilibili_danmaku_state.conf
 portable_config/scripts/bilibili_danmaku_state.conf
+*cookie*.txt
+*cookies*.txt
+portable_config/**/*cookies*.json
 
 # Chrome Cookie 桥的构建产物、运行期依赖与签名私钥
 portable_config/tools/chrome_cookie_bridge/extension.pem
@@ -71,6 +75,7 @@ portable_config/tools/chrome_cookie_bridge/host/bin/
 portable_config/tools/chrome_cookie_bridge/host/obj/
 portable_config/tools/chrome_cookie_bridge/pot_provider_src/**/node_modules/
 portable_config/tools/chrome_cookie_bridge/pot_provider_src/**/build/
+portable_config/tools/chrome_cookie_bridge/pot_provider_src/**/tsconfig.tsbuildinfo
 
 # Python 缓存 / 编辑器 / 个人文档
 __pycache__/

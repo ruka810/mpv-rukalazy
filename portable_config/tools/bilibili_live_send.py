@@ -152,6 +152,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--kind", choices=("live", "video"), default="live")
     parser.add_argument("--room", type=int, default=0)
+    parser.add_argument("--real-room", type=int, default=0)
     parser.add_argument("--bvid", default="")
     parser.add_argument("--cid", type=int, default=0)
     parser.add_argument("--page", type=int, default=1)
@@ -174,9 +175,12 @@ def main() -> int:
             cid, bvid = resolve_video_cid(opener, args.bvid, args.page, args.cid)
             send_video_danmaku(opener, cid, bvid, args.progress, message, csrf, args.color, args.mode)
             return response(True, kind="video", cid=cid, progress=max(0, args.progress))
-        if args.room <= 0:
-            raise RuntimeError("直播间编号无效")
-        room_id = resolve_room_id(opener, args.room)
+        if args.real_room > 0:
+            room_id = args.real_room
+        else:
+            if args.room <= 0:
+                raise RuntimeError("直播间编号无效")
+            room_id = resolve_room_id(opener, args.room)
         send_live_danmaku(opener, room_id, message, csrf, args.color, args.mode)
         return response(True, kind="live", room_id=room_id)
     except Exception as error:

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Net;
 using System.Net.WebSockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -23,7 +24,7 @@ internal static class Program
         {
             if (args.Length == 1 && args[0] == "--serve") return await RunWebBridgeServerAsync();
             if (args.Length == 0) return await RunNativeHostAsync();
-            if (args.Length >= 2 && args[0] == "--get") return await RunGetAsync(args[1]);
+            if (args.Length >= 2 && args[0] == "--get") return await RunGetAsync(args);
             if (args.Length >= 2 && args[0] == "--bilibili-fetch") return await RunBilibiliFetchAsync(args);
             if (args.Length == 2 && args[0] == "--session-open") return await RunSessionAsync("session-open", args[1]);
             if (args.Length == 2 && args[0] == "--session-close") return await RunSessionAsync("session-close", args[1]);
@@ -102,9 +103,17 @@ internal static class Program
         catch { }
     }
 
-    private static async Task<int> RunGetAsync(string site)
+    private static async Task<int> RunGetAsync(IReadOnlyList<string> args)
     {
-        var result = await CallServiceAsync(new { op = "get", site });
+        var site = args[1];
+        var noWait = false;
+        var refresh = false;
+        for (var i = 2; i < args.Count; i++)
+        {
+            if (args[i] == "--no-wait") noWait = true;
+            else if (args[i] == "--refresh") refresh = true;
+        }
+        var result = await CallServiceAsync(new { op = "get", site, noWait, refresh });
         await Console.Out.WriteLineAsync(result);
         return JsonDocument.Parse(result).RootElement.TryGetProperty("ok", out var ok) && ok.GetBoolean() ? 0 : 2;
     }
@@ -193,11 +202,13 @@ internal static class Program
         var executable = Environment.ProcessPath ?? throw new InvalidOperationException("Cannot locate bridge executable");
         var start = new ProcessStartInfo(executable)
         {
-            UseShellExecute = false,
-            CreateNoWindow = true,
+            // UseShellExecute = true + Hidden avoids inheriting the caller's stdout/stderr pipe
+            // handles so callers capturing output (Python/mpv/PowerShell) never hang waiting on --serve.
+            UseShellExecute = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
+            Arguments = "--serve",
             WorkingDirectory = Path.GetDirectoryName(executable) ?? AppContext.BaseDirectory,
         };
-        start.ArgumentList.Add("--serve");
         _ = Process.Start(start);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
         while (!timeout.IsCancellationRequested)
@@ -253,6 +264,7 @@ internal static class Program
         {
             cancellation.Cancel();
             session.FailPending("Chrome Cookie Bridge disconnected");
+            session.ClearCache();
             try { await pipeTask; } catch (OperationCanceledException) { }
         }
         return 0;
@@ -348,7 +360,9 @@ internal static class Program
                 return;
             }
             if (operation != "get" || !request.RootElement.TryGetProperty("site", out var siteElement)) throw new InvalidOperationException("Invalid local bridge request");
-            var cookies = await session.GetCookiesAsync(siteElement.GetString() ?? string.Empty, cancellation);
+            var noWait = request.RootElement.TryGetProperty("noWait", out var nw) && nw.ValueKind == JsonValueKind.True;
+            var refresh = request.RootElement.TryGetProperty("refresh", out var rf) && rf.ValueKind == JsonValueKind.True;
+            var cookies = await session.GetCookiesAsync(siteElement.GetString() ?? string.Empty, cancellation, forceRefresh: refresh, noWait: noWait);
             await writer.WriteLineAsync(JsonSerializer.Serialize(new { ok = true, cookies }, Json));
         }
         catch (Exception error)
@@ -526,12 +540,16 @@ internal static class Program
 
     private sealed class WebCookieSession(CancellationToken shutdown)
     {
+        private static readonly TimeSpan CookieCacheTtl = TimeSpan.FromSeconds(45);
         private readonly SemaphoreSlim _sendLock = new(1, 1);
         private readonly SemaphoreSlim _exportLock = new(1, 1);
         private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _pending = new();
         private readonly ConcurrentDictionary<string, JsonElement> _cookieCache = new();
+        private readonly ConcurrentDictionary<string, DateTimeOffset> _cookieCacheTimes = new();
+        private readonly ConcurrentDictionary<string, Task<JsonElement>> _inFlightGets = new();
         private readonly ConcurrentDictionary<string, byte> _sessions = new();
         private readonly object _socketLock = new();
+        private string? _lastExportedHash;
         private WebSocket? _socket;
         private TaskCompletionSource<bool> _connectionReady = NewConnectionSignal();
 
@@ -630,12 +648,28 @@ internal static class Program
             }
         }
 
-        public async Task<JsonElement> GetCookiesAsync(string site, CancellationToken cancellation)
+        public async Task<JsonElement> GetCookiesAsync(
+            string site,
+            CancellationToken cancellation,
+            bool forceRefresh = false,
+            bool noWait = false)
         {
             if (site is not ("bilibili" or "youtube")) throw new InvalidOperationException("Unsupported cookie site");
+
+            // 命中 TTL 内存缓存时直接返回，避免并发/短周期重复唤醒 Chrome 扩展与重复写盘
+            if (!forceRefresh
+                && _cookieCache.TryGetValue(site, out var freshCached)
+                && _cookieCacheTimes.TryGetValue(site, out var cachedAt)
+                && (DateTimeOffset.UtcNow - cachedAt) < CookieCacheTtl)
+            {
+                return freshCached.Clone();
+            }
+
             if (!Connected)
             {
                 if (_cookieCache.TryGetValue(site, out var cached)) return cached.Clone();
+                if (noWait)
+                    throw new InvalidOperationException("Chrome extension is not connected and no in-memory Cookie cache is available");
                 Task connectionTask;
                 lock (_socketLock) connectionTask = _connectionReady.Task;
                 await connectionTask.WaitAsync(TimeSpan.FromSeconds(35), cancellation);
@@ -645,6 +679,32 @@ internal static class Program
                 if (_cookieCache.TryGetValue(site, out var cached)) return cached.Clone();
                 throw new InvalidOperationException("Chrome extension is not connected and no in-memory Cookie cache is available");
             }
+
+            // Singleflight 并发合并：同站点并发请求共享单次 Chrome WS 往返
+            if (!forceRefresh)
+            {
+                var sharedTask = _inFlightGets.GetOrAdd(site, FetchFromExtensionSingleflightAsync);
+                var sharedResult = await sharedTask.WaitAsync(cancellation);
+                return sharedResult.Clone();
+            }
+
+            return await FetchCookiesOnceAsync(site, cancellation);
+        }
+
+        private async Task<JsonElement> FetchFromExtensionSingleflightAsync(string site)
+        {
+            try
+            {
+                return await FetchCookiesOnceAsync(site, shutdown);
+            }
+            finally
+            {
+                _inFlightGets.TryRemove(site, out _);
+            }
+        }
+
+        private async Task<JsonElement> FetchCookiesOnceAsync(string site, CancellationToken cancellation)
+        {
             var requestId = Guid.NewGuid().ToString("N");
             var completion = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (!_pending.TryAdd(requestId, completion)) throw new InvalidOperationException("Could not create cookie request");
@@ -780,11 +840,29 @@ internal static class Program
         public void ClearCache()
         {
             _cookieCache.Clear();
+            _cookieCacheTimes.Clear();
+            _lastExportedHash = null;
+            if (_exportLock.Wait(TimeSpan.FromSeconds(2)))
+            {
+                try
+                {
+                    if (File.Exists(CookieExportPath)) File.Delete(CookieExportPath);
+                }
+                catch (Exception error)
+                {
+                    Diagnostic("cookie-export-cleanup: " + error.GetType().Name + " " + error.Message);
+                }
+                finally
+                {
+                    _exportLock.Release();
+                }
+            }
         }
 
         private void CacheCookies(string site, JsonElement cookies)
         {
             _cookieCache[site] = cookies.Clone();
+            _cookieCacheTimes[site] = DateTimeOffset.UtcNow;
             _ = Task.Run(ExportCachedCookiesAsync);
         }
 
@@ -807,15 +885,21 @@ internal static class Program
 
                 var output = new StringBuilder();
                 output.AppendLine("# Netscape HTTP Cookie File");
-                output.AppendLine("# Exported locally by mpv Chrome Cookie Bridge.");
+                output.AppendLine("# Exported locally by mpv Chrome Cookie Bridge (cleared on session exit).");
                 output.AppendLine();
                 foreach (var row in rows.OrderBy(row => row, StringComparer.Ordinal)) output.AppendLine(row);
+
+                var serialized = output.ToString();
+                var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(serialized)));
+                if (string.Equals(_lastExportedHash, hash, StringComparison.Ordinal) && File.Exists(CookieExportPath))
+                    return;
 
                 var directory = Path.GetDirectoryName(CookieExportPath);
                 if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
                 var temporaryPath = CookieExportPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                await File.WriteAllTextAsync(temporaryPath, output.ToString(), new UTF8Encoding(false));
+                await File.WriteAllTextAsync(temporaryPath, serialized, new UTF8Encoding(false));
                 File.Move(temporaryPath, CookieExportPath, true);
+                _lastExportedHash = hash;
             }
             catch (Exception error)
             {

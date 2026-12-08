@@ -10,19 +10,22 @@ import json
 import os
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 import zlib
 
 
-def bridge_jar(bridge: str) -> http.cookiejar.CookieJar | None:
+def bridge_jar(bridge: str, force_refresh: bool = False) -> http.cookiejar.CookieJar | None:
+    if not bridge:
+        return None
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        status = subprocess.run([bridge, "--status"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, check=False, creationflags=creationflags, timeout=5)
-        status_payload = json.loads(status.stdout.decode("utf-8", "replace") or "{}")
-        if not (status_payload.get("connected") or status_payload.get("cached")):
-            return None
-        result = subprocess.run([bridge, "--get", "bilibili"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        # 优先直接请求 --get bilibili --no-wait（依赖桥接侧 TTL 缓存与 singleflight）；
+        # 若服务未连接且无 B 站缓存，--no-wait 会立即返回 ok=false，省去多余的 --status 子进程。
+        cmd = [bridge, "--get", "bilibili", "--no-wait"]
+        if force_refresh:
+            cmd.append("--refresh")
+        result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, check=False, creationflags=creationflags, timeout=40)
         payload = json.loads(result.stdout.decode("utf-8", "replace") or "{}")
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
@@ -50,6 +53,29 @@ def bridge_jar(bridge: str) -> http.cookiejar.CookieJar | None:
     return jar
 
 
+def build_opener(jar: http.cookiejar.CookieJar | None = None, proxy: str = "") -> urllib.request.OpenerDirector:
+    handlers: list[urllib.request.BaseHandler] = [
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {})
+    ]
+    if jar is not None:
+        handlers.append(urllib.request.HTTPCookieProcessor(jar))
+    return urllib.request.build_opener(*handlers)
+
+
+def fetch_bytes(
+    url: str,
+    user_agent: str,
+    referer: str = "https://www.bilibili.com/",
+    jar: http.cookiejar.CookieJar | None = None,
+    proxy: str = "",
+    timeout: int = 30,
+) -> bytes:
+    opener = build_opener(jar=jar, proxy=proxy)
+    request = urllib.request.Request(url, headers={"User-Agent": user_agent, "Referer": referer})
+    with opener.open(request, timeout=timeout) as response:
+        return decode_response_body(response.read(), response.headers.get("Content-Encoding"))
+
+
 def decode_response_body(body: bytes, content_encoding: str | None) -> bytes:
     encoding = (content_encoding or "").lower()
     if encoding == "gzip":
@@ -71,17 +97,12 @@ def main() -> int:
     parser.add_argument("--referer", default="https://www.bilibili.com/")
     parser.add_argument("--user-agent", required=True)
     args = parser.parse_args()
-    handlers = []
     jar = bridge_jar(args.bridge)
-    if jar is not None:
-        handlers.append(urllib.request.HTTPCookieProcessor(jar))
-    handlers.insert(0, urllib.request.ProxyHandler({"http": args.proxy, "https": args.proxy} if args.proxy else {}))
-    # Do not advertise compressed responses here.  The Lua callers consume the
-    # returned JSON/XML directly, and urllib does not transparently decode all
-    # encodings that curl's --compressed handled in the previous implementation.
-    request = urllib.request.Request(args.url, headers={"User-Agent": args.user_agent, "Referer": args.referer})
-    with urllib.request.build_opener(*handlers).open(request, timeout=30) as response:
-        body = decode_response_body(response.read(), response.headers.get("Content-Encoding"))
+    try:
+        body = fetch_bytes(args.url, args.user_agent, referer=args.referer, jar=jar, proxy=args.proxy, timeout=30)
+    except urllib.error.HTTPError as exc:
+        sys.stderr.write(f"HTTP {exc.code}: {exc.reason}\n")
+        return 1
     if args.output:
         with open(args.output, "wb") as stream:
             stream.write(body)

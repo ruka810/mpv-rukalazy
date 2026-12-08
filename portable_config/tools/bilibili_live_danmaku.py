@@ -23,10 +23,27 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _win_process_guard import start_parent_watchdog
+
+
+class BilibiliApiError(RuntimeError):
+    def __init__(self, code: int | None, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+STOP_EVENT = threading.Event()
+RISK_CONTROL_CODES = {-352, -412, -101, 412, 429}
+MAX_CONSECUTIVE_RISK_ERRORS = 4
 
 
 USER_AGENT = (
@@ -62,23 +79,28 @@ def close_output_streams() -> None:
 
 
 def stopped(path: str) -> bool:
-    return bool(path) and os.path.exists(path)
+    return STOP_EVENT.is_set() or (bool(path) and os.path.exists(path))
 
 
-def bridge_cookie_jar(bridge: str) -> http.cookiejar.CookieJar:
+def interruptible_sleep(seconds: float, stop_path: str) -> None:
+    deadline = time.monotonic() + max(0.0, seconds)
+    while not stopped(stop_path):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        STOP_EVENT.wait(min(0.25, remaining))
+
+
+def bridge_cookie_jar(bridge: str, force_refresh: bool = False) -> http.cookiejar.CookieJar:
     if not bridge:
         return http.cookiejar.CookieJar()
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        status = subprocess.run(
-            [bridge, "--status"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, check=False, creationflags=creationflags, timeout=5,
-        )
-        status_payload = json.loads(status.stdout.decode("utf-8", "replace") or "{}")
-        if not (status_payload.get("connected") or status_payload.get("cached")):
-            return http.cookiejar.CookieJar()
+        cmd = [bridge, "--get", "bilibili", "--no-wait"]
+        if force_refresh:
+            cmd.append("--refresh")
         result = subprocess.run(
-            [bridge, "--get", "bilibili"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, check=False, creationflags=creationflags, timeout=40,
         )
         payload = json.loads(result.stdout.decode("utf-8", "replace") or "{}")
@@ -135,11 +157,14 @@ def request_json(opener: urllib.request.OpenerDirector, url: str, referer: str) 
 
 
 def checked_request_json(opener: urllib.request.OpenerDirector, url: str, referer: str) -> dict:
-    payload = request_json(opener, url, referer)
+    try:
+        payload = request_json(opener, url, referer)
+    except urllib.error.HTTPError as exc:
+        raise BilibiliApiError(exc.code, f"Bilibili API HTTP {exc.code}: {exc.reason}") from exc
     code = payload.get("code")
     if code not in (0, None):
         message = payload.get("message") or payload.get("msg") or f"Bilibili API 返回错误（code={code}）"
-        raise RuntimeError(message)
+        raise BilibiliApiError(int(code) if isinstance(code, int) else None, f"{message} (code={code})")
     return payload
 
 
@@ -557,8 +582,24 @@ def main() -> int:
     parser.add_argument("--stop", required=True)
     parser.add_argument("--proxy", default="")
     parser.add_argument("--bridge", default="")
+    parser.add_argument("--ppid", type=int, default=0)
     args = parser.parse_args()
+
+    def _cleanup_on_parent_exit() -> None:
+        STOP_EVENT.set()
+        close_output_streams()
+        try:
+            os.remove(args.stop)
+        except OSError:
+            pass
+
+    if args.ppid > 0:
+        start_parent_watchdog(args.ppid, on_parent_exit=_cleanup_on_parent_exit, force_exit=True)
+
     cookie_jar = None
+    consecutive_errors = 0
+    consecutive_risk_errors = 0
+    cookie_refreshed_for_risk = False
     try:
         while not stopped(args.stop):
             try:
@@ -567,12 +608,41 @@ def main() -> int:
                 # not require Chrome to remain open after playback begins.
                 if cookie_jar is None:
                     cookie_jar = bridge_cookie_jar(args.bridge)
+                started_at = time.monotonic()
                 receive(args.room, args.output, args.stop, args.proxy, cookie_jar)
+                # 连接正常维持一段时间后重置错误计数
+                if time.monotonic() - started_at >= 15.0:
+                    consecutive_errors = 0
+                    consecutive_risk_errors = 0
+                    cookie_refreshed_for_risk = False
             except Exception as error:
                 if stopped(args.stop):
                     break
-                emit(args.output, {"type": "error", "message": str(error)})
-                time.sleep(5)
+                consecutive_errors += 1
+                err_code = error.code if isinstance(error, BilibiliApiError) else None
+                is_risk = err_code in RISK_CONTROL_CODES
+                if is_risk:
+                    consecutive_risk_errors += 1
+                    if not cookie_refreshed_for_risk and args.bridge:
+                        cookie_refreshed_for_risk = True
+                        refreshed = bridge_cookie_jar(args.bridge, force_refresh=True)
+                        if len(refreshed) > 0:
+                            cookie_jar = refreshed
+                else:
+                    consecutive_risk_errors = 0
+                emit(args.output, {"type": "error", "code": err_code, "message": str(error)})
+                if is_risk and consecutive_risk_errors >= MAX_CONSECUTIVE_RISK_ERRORS:
+                    emit(args.output, {
+                        "type": "error",
+                        "code": err_code,
+                        "fatal": True,
+                        "message": f"触发 Bilibili 风控/鉴权限制（code={err_code}），已暂停直播弹幕重连",
+                    })
+                    break
+                backoff = min(60.0, 5.0 * (2 ** min(consecutive_errors - 1, 4)))
+                if is_risk:
+                    backoff = max(backoff, 15.0)
+                interruptible_sleep(backoff, args.stop)
     finally:
         close_output_streams()
         try:

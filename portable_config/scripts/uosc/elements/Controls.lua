@@ -47,8 +47,10 @@ function Controls:init_options()
 		chapters           = 'command:bookmark:script-binding uosc/chapters#chapters>0?' .. ulang._button07,
 		editions           = 'command:bookmarks:script-binding uosc/editions#editions>1?' .. ulang._button08,
 		['stream-quality'] = 'command:high_quality:script-binding uosc/stream-quality?' .. ulang._button09,
+		-- [RUKALAZY START: custom-control-shorthands]
 		['danmaku']        = 'command:chat:script-binding bilibili_danmaku/menu?Bilibili 弹幕',
 		['send-danmaku']   = 'command:send:script-binding uosc/send-live-danmaku?发送弹幕',
+		-- [RUKALAZY END: custom-control-shorthands]
 		['open-file']      = 'command:file_open:script-binding uosc/open-file?' .. ulang._button10,
 		items              = 'command:list_alt:script-binding uosc/items?' .. ulang._button11,
 		prev               = 'command:arrow_back_ios:script-binding uosc/prev?' .. ulang._button12,
@@ -326,10 +328,12 @@ function Controls:register_badge_updater(badge, element)
 end
 
 function Controls:get_visibility()
+	-- [RUKALAZY START: clean-mode-and-time-edit]
 	if state.clean_mode then return 0 end
-	return (Elements:v('speed', 'dragging') or Elements:v('time', 'editing') or Elements:v('time', 'danmaku')) and 1
+	return (Elements:v('speed', 'dragging') or Elements:v('time', 'editing')) and 1
 		or Elements:maybe('timeline', 'get_is_hovered')
 		and -1 or Element.get_visibility(self)
+	-- [RUKALAZY END: clean-mode-and-time-edit]
 end
 
 function Controls:update_dimensions()

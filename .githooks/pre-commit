@@ -14,28 +14,34 @@ while IFS= read -r f; do
         *.log|*.pem|*.crx|*.pdb|*.pyc|*.pyo|*.bak|*.orig|*.rej|*.tmp)
             blocked="$blocked
   $f" ;;
-        *.exe|*.com|*.dll|*.pyd|*.engine|*.engine.cache|*.onnx|*.bin)
+        *.exe|*.com|*.dll|*.pyd|*.cat|*.engine|*.engine.cache|*.onnx|*.bin|*.pth|*.safetensors)
+            blocked="$blocked
+  $f" ;;
+        *.zip|*.7z|*.rar)
             blocked="$blocked
   $f" ;;
         *.mp4|*.mkv|*.wav|*.flac|*.srt|*.ass)
             blocked="$blocked
   $f" ;;
-        *__pycache__/*|*/__pycache__/*)
+        *__pycache__/*|*/__pycache__/*|*node_modules/*|*/node_modules/*|*tsconfig.tsbuildinfo)
             blocked="$blocked
   $f" ;;
-        Lib/*|Scripts/*|vs-plugins/*|_backup/*|_release/*|.screenshots/*)
+        Lib/*|Scripts/*|vs-plugins/*|vs-coreplugins/*|vs-scripts/*|vsgenstubs4/*|_backup/*|_release/*|.screenshots/*)
             blocked="$blocked
   $f" ;;
         portable_config/_cache/*|portable_config/cache/*|portable_config/watch_later/*)
             blocked="$blocked
   $f" ;;
-        portable_config/saved-props.json|portable_config/live-favorites.json|portable_config/sub_color_presets.json|portable_config/sub_outline_color_presets.json)
+        portable_config/saved-props.json|portable_config/live-favorites.json|portable_config/sub_color_presets.json|portable_config/sub_outline_color_presets.json|portable_config/playlist_temp.mpl)
+            blocked="$blocked
+  $f" ;;
+        *cookie*.txt|*cookies*.txt|*cookies*.json)
             blocked="$blocked
   $f" ;;
         portable_config/tools/*.lock|portable_config/bilibili_danmaku_state.conf|portable_config/scripts/bilibili_danmaku_state.conf)
             blocked="$blocked
   $f" ;;
-        portable_config/tools/chrome_cookie_bridge/*.pem|portable_config/tools/chrome_cookie_bridge/*.crx|portable_config/tools/chrome_cookie_bridge/com.mpv_lazy.cookie_bridge.json|portable_config/tools/chrome_cookie_bridge/vendor/*|portable_config/tools/chrome_cookie_bridge/host/bin/*|portable_config/tools/chrome_cookie_bridge/host/obj/*)
+        portable_config/tools/chrome_cookie_bridge/*.pem|portable_config/tools/chrome_cookie_bridge/*.crx|portable_config/tools/chrome_cookie_bridge/com.mpv_lazy.cookie_bridge.json|portable_config/tools/chrome_cookie_bridge/publish_*/*|portable_config/tools/chrome_cookie_bridge/vendor/*|portable_config/tools/chrome_cookie_bridge/host/bin/*|portable_config/tools/chrome_cookie_bridge/host/obj/*|portable_config/tools/chrome_cookie_bridge/pot_provider_src/*/build/*)
             blocked="$blocked
   $f" ;;
         .trae/*|.vscode/*|*.pptx)
@@ -53,6 +59,33 @@ if [ -n "$blocked" ]; then
     echo "请取消暂存后重试："
     echo "  git restore --staged <文件>"
     echo "如确认要提交，使用：git commit --no-verify"
+    exit 1
+fi
+
+# 纵深内容扫描：拦截误提交的 Netscape Cookie 文件、B站/YouTube 登录凭证或私钥内容
+secret_hits=""
+while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    case "$f" in
+        .githooks/pre-commit|docs/*|README.md) continue ;;
+    esac
+    added=$(git diff --cached -U0 -- "$f" 2>/dev/null | grep -E '^\+' | grep -vE '^\+\+\+' || true)
+    [ -z "$added" ] && continue
+    if printf '%s\n' "$added" | grep -Eq '(^\+# Netscape HTTP Cookie File|-----BEGIN ([A-Z ]+ )?PRIVATE KEY-----|(SESSDATA|bili_jct|DedeUserID|SAPISID|__Secure-3PSID)([[:space:]]*[:=][[:space:]]*|[[:space:]]+)[A-Za-z0-9_%.,-]{8,})'; then
+        secret_hits="$secret_hits
+  $f"
+    fi
+done <<EOF
+$(git diff --cached --name-only --diff-filter=ACM)
+EOF
+
+if [ -n "$secret_hits" ]; then
+    echo "✗ 提交被阻止：检测到疑似 Cookie 凭证或私钥内容"
+    printf '%s\n' "$secret_hits"
+    echo ""
+    echo "请检查暂存内容并移除敏感信息后重试："
+    echo "  git diff --cached <文件>"
+    echo "如确认是无害测试/文档示例，使用：git commit --no-verify"
     exit 1
 fi
 

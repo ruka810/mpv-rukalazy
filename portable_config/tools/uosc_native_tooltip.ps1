@@ -503,7 +503,7 @@ public sealed class HostedDarkInputDialog : Form
     public string ResultText { get; private set; }
     public bool Accepted { get; private set; }
 
-    public HostedDarkInputDialog(string title, string subtitle, string initial, string hint, IntPtr ownerHwnd)
+    public HostedDarkInputDialog(string title, string subtitle, string initial, string hint, IntPtr ownerHwnd, bool password)
     {
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -575,7 +575,8 @@ public sealed class HostedDarkInputDialog : Form
             Location = new Point(10, 7),
             Size = new Size(boxWrap.Width - 20, 22),
             Text = initial ?? String.Empty,
-            ImeMode = ImeMode.On,
+            ImeMode = password ? ImeMode.Disable : ImeMode.On,
+            UseSystemPasswordChar = password,
         };
         boxWrap.Controls.Add(inputBox);
         y += 42;
@@ -885,12 +886,13 @@ public static class UoscNativeTooltip
         string subtitle = StringValue(data, "subtitle");
         string initial = StringValue(data, "initial");
         string hint = StringValue(data, "hint");
+        bool password = BoolValue(data, "password");
         if (String.IsNullOrWhiteSpace(hint)) hint = "按 Enter 保存，清空内容可删除备注，Esc 取消";
         long rawHandle;
         Int64.TryParse(StringValue(data, "window_id"), out rawHandle);
         string replyFile = StringValue(data, "reply_file");
 
-        var dlg = new HostedDarkInputDialog(title, subtitle, initial, hint, new IntPtr(rawHandle));
+        var dlg = new HostedDarkInputDialog(title, subtitle, initial, hint, new IntPtr(rawHandle), password);
         activeDialog = dlg;
         dlg.FormClosed += delegate
         {
@@ -1039,6 +1041,15 @@ public static class UoscNativeTooltip
     {
         object value;
         return data.TryGetValue(key, out value) && value != null ? Convert.ToString(value) : String.Empty;
+    }
+
+    private static bool BoolValue(Dictionary<string, object> data, string key)
+    {
+        object value;
+        if (!data.TryGetValue(key, out value) || value == null) return false;
+        if (value is bool) return (bool)value;
+        bool parsed;
+        return Boolean.TryParse(Convert.ToString(value), out parsed) && parsed;
     }
 }
 '@

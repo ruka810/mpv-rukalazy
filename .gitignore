@@ -60,6 +60,7 @@ portable_config/playlist_temp.mpl
 portable_config/tools/*.lock
 portable_config/bilibili_danmaku_state.conf
 portable_config/scripts/bilibili_danmaku_state.conf
+portable_config/translate_config.json
 *cookie*.txt
 *cookies*.txt
 portable_config/**/*cookies*.json

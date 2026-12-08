@@ -5,7 +5,7 @@
 
 本项目是 [mpv](https://github.com/mpv-player/mpv) 的便携配置集合。把整个文件夹复制到任意盘符、任意目录即可运行，配置、字体、脚本、着色器都跟随目录，不写注册表（除非你主动运行注册脚本）。
 
-**适用环境**：Windows 10 / 11 64 位；DX12 补帧/超分兼容主流显卡，RTX TensorRT 补帧与 Whisper CUDA 需要 NVIDIA 显卡。
+**适用环境**：Windows 10 / 11 64 位；DX12 补帧/超分兼容主流显卡，RTX TensorRT 补帧与 Whisper 的 CUDA 加速需要 NVIDIA 显卡（无 N 卡可用 CPU 运行 Whisper，速度较慢）。
 
 - **详细安装与配置教程：[docs/使用教程.md](docs/使用教程.md)**
 - **下载：请到本仓库的 [Releases](../../releases) 获取完整懒人包（推荐）**
@@ -60,7 +60,7 @@ B 站视频：弹幕 + uosc 控制栏 + 字幕轨道。
 | 弹幕字号 | `Shift+↑ / Shift+↓` | 每次 ±10% |
 | 发送弹幕（视频/直播） | `b` | 需登录态（Chrome Cookie 桥），原生深色悬浮输入条（输入法跟手），视频弹幕支持选位置/颜色与即时上屏 |
 | 实时字幕 | `q` | **B 站 AI 字幕优先**，没有 AI 字幕时回退到本地 Whisper；再按关闭并释放后台会话 |
-| 实时翻译 | `w` | 仅翻译非中文字幕，不阻塞原字幕，支持 `dict-chrome-ex` / `gtx` 双接口回退 |
+| 实时翻译 | `w` | 三态切换：**关闭 → 双语（原文+译文）→ 仅译文**；默认微软翻译直连，右键「字幕翻译」可切换 Google / AI，仅翻译非中文字幕 |
 | 播放列表与收藏 | `v` / `[` / `]` | 播放列表与收藏夹分页管理，支持备注编辑、上一个/下一个切换 |
 | 剪贴板播放 | `Ctrl+v` / `Ctrl+Shift+v` | 仅播放当前分 P / 展开整个合集 |
 | 直播画质与线路 | 右键菜单 | 支持 B 站/YouTube 直播与点播画质/编码/协议筛选与自动 DVR 探测 |
@@ -149,7 +149,7 @@ powershell -ExecutionPolicy Bypass -File "D:\mpv-rukalazy\portable_config\tools\
 | Chrome + Cookie 桥扩展 | B 站 AI 字幕、会员内容、直播弹幕发送 | 见 [教程 · Cookie 桥](docs/使用教程.md#3-chrome-cookie-桥可选但推荐)（Edge 需额外注册） |
 | Tampermonkey + 投递脚本 | 在浏览器里点按钮，用 mpv 播放网页视频 | 见 [教程 · 浏览器投递](docs/使用教程.md#4-浏览器在-mpv-播放可选) |
 | Node.js 18+ | YouTube PO Token（不装可能影响部分 YouTube 视频） | <https://nodejs.org/>，装完在 `PATH` 中 |
-| whisper.cpp CUDA + 模型 | B 站没有 AI 字幕时的实时字幕 | 见 [教程 · Whisper](docs/使用教程.md#5-whisper-实时字幕可选) |
+| whisper.cpp CUDA + 模型 | B 站没有 AI 字幕、本地生肉视频的实时字幕（默认模型 `ggml-large-v3-turbo-q5_0.bin`，574 MB） | 见 [教程 · Whisper](docs/使用教程.md#5-whisper-实时字幕可选) |
 | NVIDIA 显卡驱动 + `DLC-vsNV` | `RIFE_RTX` / `DRBA_RTX` / `UAI_RTX` 与 Whisper CUDA | 见上文 Release 扩展包 |
 
 ---
@@ -286,8 +286,17 @@ B 站已默认直连，不开代理也能正常播放和浏览器投递。如果
 **Q：为什么 `RIFE_RTX` / `DRBA_RTX` 没效果，但 `RIFE_DX12` 可用？**
 标准版默认不含 3.5 GB 的 `vsmlrt-cuda` 运行库。如需 RTX TensorRT 加速，请额外下载并覆盖 `DLC-vsNV` 扩展包（仅 NVIDIA 显卡支持）；AMD/Intel 或不想下大扩展包可直接使用 `MVTools_快速` 或 `*_DX12`。
 
+**Q：Whisper 模型去哪下载？怎么选？**
+推荐 `ggml-large-v3-turbo-q5_0.bin`（574 MB，精度与速度平衡）：
+[HuggingFace](https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin) /
+[国内镜像](https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin)。
+显存紧张或 CPU 运行可换 `ggml-small-q5_1.bin`（190 MB）。放到 `<解压目录>\whisper\models\`，文件名保持默认即可。完整步骤见 [教程 · Whisper](docs/使用教程.md#5-whisper-实时字幕可选)。
+
 **Q：Whisper 没反应？**
-确认 `whisper-server.exe` 与模型路径正确（默认依次查找 `whisper_realtime-whisper_root`、包内 `whisper\`、当前盘符 `\whisper`）。
+确认 `whisper-server.exe` 与 `models\ggml-large-v3-turbo-q5_0.bin` 都在 `whisper\` 目录；`ffmpeg` 在 `PATH`；看 `mpv.com` 输出。模型下载见上一条。
+
+**Q：W 键翻译怎么换引擎 / 填 AI Key？**
+默认使用微软免费翻译，大陆网络直连。右键 →「字幕翻译」可切换微软 / Google / AI 大模型翻译：Google 需要本地代理；AI 默认 DeepSeek，填好 API Key 即可使用。配置保存在本机 `portable_config/translate_config.json`，已排除 Git 与发布包。
 
 **Q：移动了文件夹之后浏览器投递/文件关联失效？**
 重新运行 `installer/mpv-register.bat` 与 `portable_config/tools/install_bridge_scheme.ps1`（注册信息里记的是绝对路径）。

@@ -9,40 +9,46 @@ local utils = require 'mp.utils'
 
 local PYTHON = mp.command_native({ 'expand-path', '~~/../python.exe' })
 local HELPER = mp.command_native({ 'expand-path', '~~/tools/bilibili_ai_subtitle.py' })
-local CURL = 'curl.exe'
 local BRIDGE = mp.command_native({ 'expand-path', '~~/tools/chrome_cookie_bridge/publish_v13/mpv-cookie-bridge.exe' })
 local USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/138.0.0.0 Safari/537.36'
+
+local function load_translate_engine()
+    local ok, mod = pcall(require, 'translate_engine')
+    if ok and type(mod) == 'table' then return mod end
+    local module_path = mp.find_config_file('script-modules/translate_engine.lua')
+    if module_path then return dofile(module_path) end
+    local source = debug.getinfo(1, 'S').source
+    local script_path = source:match('^@(.+)$')
+    local dir = script_path and script_path:match('^(.*)[/\\][^/\\]+$') or '.'
+    return dofile(dir .. '/../script-modules/translate_engine.lua')
+end
+
+local translate_engine = load_translate_engine()
 
 local TRACK_TITLE = 'Bilibili AI字幕'
 local MIN_TRANSLATE_INTERVAL = 0.8
 local TRANSLATE_FAIL_COOLDOWN = 30
-local TRANSLATE_TARGET = 'zh-CN'
--- 与 whisper_realtime 相同的翻译端点顺序：优先 Chrome 内置接口，失败回退 gtx。
-local TRANSLATE_ENDPOINTS = {
-    {
-        url = 'https://translate.googleapis.com/translate_a/t',
-        params = { 'anno=3', 'client=dict-chrome-ex', 'sl=auto', 'tl=zh-CN', 'v=1.0' },
-    },
-    {
-        url = 'https://translate.googleapis.com/translate_a/single',
-        params = { 'client=gtx', 'sl=auto', 'tl=zh-CN', 'dt=t' },
-    },
-}
+local TRANSLATE_FAIL_RETRY_SECONDS = 60
+local TRANSLATE_WINDOW_BEHIND = 15
+local TRANSLATE_WINDOW_AHEAD = 120
 
 local state = {
     mode = nil,                 -- nil | 'ai' | 'whisper'
     loading = false,
     generation = 0,
+    translation_generation = 0,
+    ai_translate_mode = 'off',  -- 'off' | 'bilingual' | 'translated_only'
     fetch_job = nil,
-    translate_job = nil,
     track_id = nil,
     srt_path = nil,
     entries = {},               -- {from, to, text, key}
     translation_cache = {},     -- [comparable key] = 译文
     translation_pending = {},   -- [comparable key] = true
+    translation_failed = {},    -- [comparable key] = 最近一次失败时刻
     translation_busy = false,
     translation_last_sent = 0,
     translation_retry_after = 0,
+    translate_config_warn_at = 0,
     meta = nil,                 -- {lan, lan_doc}
     previous_sub_pos = nil,
     previous_secondary_sub_pos = nil,
@@ -185,7 +191,7 @@ local function parse_srt(srt)
     return entries
 end
 
--- 把当前条目重建为双语 SRT 文本并写回缓存文件，sub-reload 原位更新轨道。
+-- 把当前条目重建为 SRT 文本（按翻译模式输出原文 / 双语 / 仅译文）并写回缓存文件，sub-reload 原位更新轨道。
 local function rebuild_and_reload()
     if not state.srt_path then return end
     local rows = {}
@@ -195,9 +201,15 @@ local function rebuild_and_reload()
         rows[#rows + 1] = tostring(number)
         rows[#rows + 1] = format_srt_time(entry.from) .. ' --> ' .. format_srt_time(entry.to)
         local line = entry.text
-        if state.ai_translate then
+        if state.ai_translate_mode ~= 'off' then
             local translated = state.translation_cache[entry.key]
-            if translated and translated ~= '' then line = line .. '\n' .. translated end
+            if translated and translated ~= '' then
+                if state.ai_translate_mode == 'translated_only' then
+                    line = translated
+                else
+                    line = line .. '\n' .. translated
+                end
+            end
         end
         rows[#rows + 1] = line
         rows[#rows + 1] = ''
@@ -209,125 +221,107 @@ local function rebuild_and_reload()
     pcall(mp.commandv, 'sub-reload', tostring(track_id))
 end
 
-local function configured_proxy()
-    local options = mp.get_property_native('options/ytdl-raw-options')
-    if type(options) == 'table' then
-        if type(options.proxy) == 'string' and options.proxy ~= '' then return options.proxy end
-        for _, item in pairs(options) do
-            if type(item) == 'string' then
-                local proxy = item:match('^%s*proxy=(.+)$')
-                if proxy and proxy ~= '' then return proxy end
-            end
-        end
-    end
-    if type(options) == 'string' then
-        for item in options:gmatch('[^,;]+') do
-            local proxy = item:match('^%s*proxy=(.+)$')
-            if proxy and proxy ~= '' then return proxy end
-        end
-    end
-    local proxy = mp.get_property('http-proxy')
-    if proxy and proxy ~= '' then return proxy end
-    local router_proxy = mp.get_property_native('user-data/proxy_router/proxy')
-    return type(router_proxy) == 'string' and router_proxy ~= '' and router_proxy or nil
-end
-
--- 解析翻译接口响应（与 whisper 相同）：gtx 为多行数组，dict-chrome-ex 为平铺数组。
-local function parse_translation(data)
-    if type(data) ~= 'table' or type(data[1]) ~= 'table' then return '' end
-    if type(data[1][1]) == 'table' then
-        local parts = {}
-        for _, row in ipairs(data[1]) do
-            if type(row) == 'table' and type(row[1]) == 'string' and row[1] ~= '' then
-                parts[#parts + 1] = row[1]
-            end
-        end
-        return table.concat(parts)
-    end
-    local trans = data[1][1]
-    if type(trans) == 'string' and trans ~= '' then return trans end
-    return ''
-end
-
 local translation_timer
 
-local function do_translate(key, source_text, endpoint_index, generation)
+local function warn_translate_config(code)
+    local now = mp.get_time()
+    if now - (state.translate_config_warn_at or 0) < 10 then return end
+    state.translate_config_warn_at = now
+    if code == 'missing-key' then
+        mp.osd_message('AI 翻译未配置 API Key：右键 → 字幕翻译', 4)
+    elseif code == 'proxy-missing' then
+        mp.osd_message('当前翻译引擎未配置代理：右键 → 字幕翻译', 4)
+    elseif code == 'invalid-url' then
+        mp.osd_message('AI 翻译接口地址无效：右键 → 字幕翻译', 4)
+    end
+end
+
+local function do_translate(key, source_text, generation)
+    local trans_gen = state.translation_generation
     state.translation_busy = true
     state.translation_last_sent = mp.get_time()
-    local endpoint = TRANSLATE_ENDPOINTS[endpoint_index]
-    local proxy = configured_proxy()
-    local args = { CURL, '--silent', '--show-error', '--fail', '--connect-timeout', '5', '--max-time', '15', '-G' }
-    for _, param in ipairs(endpoint.params) do
-        args[#args + 1] = '--data-urlencode'
-        args[#args + 1] = param
-    end
-    args[#args + 1] = '--data-urlencode'
-    args[#args + 1] = 'q=' .. source_text
-    if proxy then
-        args[#args + 1] = '--proxy'
-        args[#args + 1] = proxy
-    end
-    args[#args + 1] = endpoint.url
-    abort_job(state.translate_job)
-    state.translate_job = mp.command_native_async({
-        name = 'subprocess',
-        args = args,
-        capture_stdout = true,
-        capture_stderr = true,
-        capture_size = 64 * 1024,
-        playback_only = false,
-    }, function(success, result, error_message)
-        state.translate_job = nil
-        if generation ~= state.generation then return end
-        local stdout = result and result.stdout or ''
-        if success and result and result.status == 0 then
-            local data = utils.parse_json(stdout)
-            local translated = parse_translation(data)
-            if translated ~= '' then
-                state.translation_cache[key] = translated
-                state.translation_pending[key] = nil
-                state.translation_busy = false
-                if state.mode == 'ai' and state.ai_translate then rebuild_and_reload() end
-                return
-            end
-        end
-        if endpoint_index < #TRANSLATE_ENDPOINTS then
-            do_translate(key, source_text, endpoint_index + 1, generation)
+    translate_engine.translate(source_text or key, 'ai_subtitle', function(ok, translated, err_code, detail)
+        if generation ~= state.generation or trans_gen ~= state.translation_generation then return end
+        if err_code == 'aborted' then
+            state.translation_busy = false
             return
         end
+        if ok and translated and translated ~= '' then
+            state.translation_cache[key] = translated
+            state.translation_pending[key] = nil
+            state.translation_failed[key] = nil
+            state.translation_busy = false
+            if state.mode == 'ai' and state.ai_translate_mode ~= 'off' then rebuild_and_reload() end
+            return
+        end
+        state.translation_failed[key] = mp.get_time()
         state.translation_busy = false
-        msg.error(string.format('[bilibili_ai_subtitle] translate all endpoints failed: key=%q success=%s status=%s error=%s stdout=%s',
-            key, tostring(success), tostring(result and result.status), tostring(error_message),
-            trim(stdout):sub(1, 512)))
+        warn_translate_config(err_code)
+        msg.error(string.format('[bilibili_ai_subtitle] translate failed: key=%q err=%s detail=%s',
+            key, tostring(err_code), trim(detail or ''):sub(1, 512)))
         state.translation_retry_after = mp.get_time() + TRANSLATE_FAIL_COOLDOWN
     end)
 end
 
--- 翻译泵：单飞行 + 最小间隔 + 失败冷却，按播放位置邻近度优先（最近的最先出译文）。
+-- 翻译泵：单飞行 + 最小间隔 + 失败冷却 + 时间窗口（避免长视频预译全片浪费付费 AI Token），按播放位置邻近度优先。
 local function pump_translation()
-    if state.mode ~= 'ai' or not state.ai_translate or state.translation_busy then return end
+    if state.mode ~= 'ai' or state.ai_translate_mode == 'off' or state.translation_busy then return end
     if mp.get_time() < state.translation_retry_after then return end
     if mp.get_time() - state.translation_last_sent < MIN_TRANSLATE_INTERVAL then return end
     local current = now_time()
+    local now = mp.get_time()
+    local has_any_pending = false
     local best_entry, best_distance
     for _, entry in ipairs(state.entries) do
         local key = entry.key
         if key and key ~= '' and state.translation_pending[key] and not state.translation_cache[key] then
-            local distance = current and math.abs(entry.from - current) or math.huge
-            if not best_entry or distance < best_distance then
-                best_entry, best_distance = entry, distance
+            has_any_pending = true
+            local in_window = (not current)
+                or (entry.to >= current - TRANSLATE_WINDOW_BEHIND and entry.from <= current + TRANSLATE_WINDOW_AHEAD)
+            if in_window
+                and not (state.translation_failed[key] and now - state.translation_failed[key] < TRANSLATE_FAIL_RETRY_SECONDS) then
+                local distance = current and math.abs(entry.from - current) or math.huge
+                if not best_entry or distance < best_distance then
+                    best_entry, best_distance = entry, distance
+                end
             end
         end
     end
     if best_entry then
-        do_translate(best_entry.key, best_entry.text, 1, state.generation)
-    elseif translation_timer then
+        do_translate(best_entry.key, best_entry.text, state.generation)
+    elseif not has_any_pending and translation_timer then
         translation_timer:kill()
     end
 end
 
+local function clear_translation_state()
+    state.translation_generation = state.translation_generation + 1
+    translate_engine.abort('ai_subtitle')
+    state.translation_cache = {}
+    state.translation_pending = {}
+    state.translation_failed = {}
+    state.translation_busy = false
+    state.translation_last_sent = 0
+    state.translation_retry_after = 0
+end
+
+local function on_translate_config_changed()
+    clear_translation_state()
+    if state.mode ~= 'ai' or state.ai_translate_mode == 'off' then return end
+    local has_pending = false
+    for _, entry in ipairs(state.entries) do
+        local key = entry.key
+        if key and key ~= '' then
+            state.translation_pending[key] = true
+            has_pending = true
+        end
+    end
+    rebuild_and_reload()
+    if has_pending and translation_timer then translation_timer:resume() end
+end
+
 local function translation_tick()
-    if state.mode == 'ai' and state.ai_translate then pump_translation() end
+    if state.mode == 'ai' and state.ai_translate_mode ~= 'off' then pump_translation() end
 end
 
 -- 从助手 stderr 提取 @meta JSON 行。
@@ -402,9 +396,11 @@ local function mount_ai_subtitle(srt, meta, bvid, page)
     state.srt_path = path
     state.meta = meta
     state.entries = parse_srt(srt)
-    state.ai_translate = false
+    state.ai_translate_mode = 'off'
+    state.translation_generation = state.translation_generation + 1
     state.translation_cache = {}
     state.translation_pending = {}
+    state.translation_failed = {}
     state.translation_busy = false
     state.translation_last_sent = 0
     state.translation_retry_after = 0
@@ -452,16 +448,17 @@ end
 
 local function cleanup_ai()
     state.generation = state.generation + 1
+    state.translation_generation = state.translation_generation + 1
     abort_job(state.fetch_job)
     state.fetch_job = nil
-    abort_job(state.translate_job)
-    state.translate_job = nil
+    translate_engine.abort('ai_subtitle')
     state.loading = false
     state.mode = nil
-    state.ai_translate = false
+    state.ai_translate_mode = 'off'
     state.translation_busy = false
     state.translation_cache = {}
     state.translation_pending = {}
+    state.translation_failed = {}
     if translation_timer then translation_timer:kill() end
     remove_generated_tracks()
     if state.srt_path then
@@ -513,36 +510,49 @@ local function toggle()
     fetch_and_mount(bvid, page)
 end
 
+local function queue_ai_pending()
+    local has_pending = false
+    for _, entry in ipairs(state.entries) do
+        local key = entry.key
+        if key and key ~= '' and not state.translation_cache[key] then
+            state.translation_pending[key] = true
+            has_pending = true
+        end
+    end
+    return has_pending
+end
+
 local function translate()
     if state.mode == 'ai' then
-        if state.ai_translate then
-            state.ai_translate = false
-            state.translation_pending = {}
-            if translation_timer then translation_timer:kill() end
-            rebuild_and_reload()
-            mp.osd_message('B站 AI字幕翻译：已关闭', 2)
-            return
-        end
-        local lan = (type(state.meta) == 'table' and tostring(state.meta.lan or '')):lower()
-        if lan:match('^zh') or lan:match('^ai%-zh') then
-            mp.osd_message('B站 AI字幕已是中文，无需翻译', 2)
-            return
-        end
-        state.ai_translate = true
-        local has_pending = false
-        for _, entry in ipairs(state.entries) do
-            local key = entry.key
-            if key and key ~= '' and not state.translation_cache[key] then
-                state.translation_pending[key] = true
-                has_pending = true
+        if state.ai_translate_mode == 'off' then
+            local lan = (type(state.meta) == 'table' and tostring(state.meta.lan or '')):lower()
+            if lan:match('^zh') or lan:match('^ai%-zh') then
+                mp.osd_message('B站 AI字幕已是中文，无需翻译', 2)
+                return
             end
+            state.ai_translate_mode = 'bilingual'
+            local has_pending = queue_ai_pending()
+            rebuild_and_reload()
+            if has_pending and translation_timer then translation_timer:resume() end
+            mp.osd_message('B站 AI字幕翻译：双语（原文+译文）', 2)
+            return
         end
+        if state.ai_translate_mode == 'bilingual' then
+            state.ai_translate_mode = 'translated_only'
+            local has_pending = queue_ai_pending()
+            rebuild_and_reload()
+            if has_pending and translation_timer then translation_timer:resume() end
+            mp.osd_message('B站 AI字幕翻译：仅译文', 2)
+            return
+        end
+        state.ai_translate_mode = 'off'
+        state.translation_pending = {}
+        if translation_timer then translation_timer:kill() end
         rebuild_and_reload()
-        if has_pending and translation_timer then translation_timer:resume() end
-        mp.osd_message('B站 AI字幕翻译：已开启', 2)
+        mp.osd_message('B站 AI字幕翻译：已关闭', 2)
         return
     end
-    -- 非 AI 模式：转发 Whisper 翻译开关。
+    -- 非 AI 模式：转发 Whisper 翻译模式切换。
     mp.commandv('script-binding', 'whisper_realtime/translate')
 end
 
@@ -566,6 +576,8 @@ end)
 -- 与 whisper_realtime 相同的注册方式：命名绑定，供 input 配置的 script-binding 触发。
 mp.add_key_binding(nil, 'toggle', toggle)
 mp.add_key_binding(nil, 'translate', translate)
+mp.register_script_message('translate-config-changed', on_translate_config_changed)
+mp.register_script_message('translate-cache-clear', on_translate_config_changed)
 
 mp.register_event('file-loaded', close_on_file_change)
 mp.register_event('end-file', close_on_file_change)

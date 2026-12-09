@@ -13,7 +13,7 @@ function Time:init(props)
 	self.cursor_index = 0
 	self.select_all = false
 	self.cancel_click_listener = nil
-	self.restore_edit_ime = false
+	self.previous_input_ime = false
 	self.layout_key = nil
 	self.layout_refresh_pending = false
 end
@@ -112,8 +112,9 @@ function Time:begin_edit()
 	self.input = format_time(state.time, state.duration)
 	self.cursor_index = #self.input
 	self.select_all = true
-	self.restore_edit_ime = state.ime_active == false
-	if self.restore_edit_ime then mp.set_property_bool('input-ime', true) end
+	-- 时间输入只接受数字与冒号，编辑期间关闭输入法，避免候选窗抢焦点或出现在屏幕左上角。
+	self.previous_input_ime = mp.get_property_bool('input-ime', false)
+	if self.previous_input_ime then mp.set_property_bool('input-ime', false) end
 
 	local flags = {repeatable = true, complex = true}
 	local function bind(key, handler)
@@ -145,8 +146,8 @@ function Time:end_edit()
 		self.cancel_click_listener = nil
 	end
 	if not self.editing then return end
-	if self.restore_edit_ime then mp.set_property_bool('input-ime', false) end
-	self.restore_edit_ime = false
+	if self.previous_input_ime then mp.set_property_bool('input-ime', true) end
+	self.previous_input_ime = false
 	self.editing = false
 	self.input = ''
 	self.cursor_index = 0
@@ -253,21 +254,33 @@ function Time:render()
 	local opts = {size = self.font_size, color = bgt, border = options.text_border * state.scale, border_color = bg}
 
 	if self.editing then
-		local text_width_value = math.max(text_width(text == '' and '00:00' or text, opts), self.font_size * 3)
+		local is_empty = text == ''
+		local display_text = is_empty and '00:00' or text
+		local text_width_value = math.max(text_width(display_text, opts), self.font_size * 3)
 		local padding = round(self.font_size * 0.5)
 		local ax, bx = center_x - text_width_value / 2 - padding, center_x + text_width_value / 2 + padding
 		ass:rect(ax, self.ay, bx, self.by, {color = bg, opacity = 0.86, radius = state.radius, border = 1, border_color = fg})
 
-		if self.select_all and text ~= '' then
-			ass:rect(center_x - text_width_value / 2, center_y - self.font_size * 0.55,
+		local text_left = center_x - text_width_value / 2
+		local caret_x = text_left
+		if self.select_all and not is_empty then
+			ass:rect(text_left, center_y - self.font_size * 0.55,
 				center_x + text_width_value / 2, center_y + self.font_size * 0.55, {color = fg, opacity = 0.8})
 			opts.color, opts.border_color = bg, fg
+			ass:txt(center_x, center_y, 5, ass_escape(text), opts)
+			caret_x = center_x + text_width_value / 2
+		elseif is_empty then
+			ass:txt(center_x, center_y, 5, display_text, opts)
+		else
+			-- 以光标为锚点分两段绘制，避免 libass 实际字宽与 text_width 估算差异导致光标偏移。
+			local head = text:sub(1, self.cursor_index)
+			local tail = text:sub(self.cursor_index + 1)
+			caret_x = text_left + text_width(head, opts)
+			if head ~= '' then ass:txt(caret_x, center_y, 6, ass_escape(head), opts) end
+			if tail ~= '' then ass:txt(caret_x, center_y, 4, ass_escape(tail), opts) end
 		end
 
-		ass:txt(center_x, center_y, 5, text == '' and '00:00' or ass_escape(text), opts)
 		if not self.select_all then
-			local text_left = center_x - text_width_value / 2
-			local caret_x = text_left + text_width(text:sub(1, self.cursor_index), opts)
 			ass:rect(caret_x, center_y - self.font_size * 0.58, caret_x + math.max(1, state.scale),
 				center_y + self.font_size * 0.58, {color = fg, opacity = 1})
 		end

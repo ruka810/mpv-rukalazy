@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "version": "2.2.2",
+  "runtimeEpoch": 1,
+  "runtimeNote": "基础运行环境（mpv / Python 3.14 / VapourSynth / Cookie Bridge publish_v13）",
+  "legacyObsoleteFiles": [
+    "portable_config/scripts/bilibili_danmaku.lua",
+    "portable_config/scripts/uosc/elements/LiveDanmaku.lua",
+    "portable_config/tools/bilibili_danmaku_session_holder.ps1"
+  ]
+}

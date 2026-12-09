@@ -1,0 +1,37 @@
+### mpv-rukalazy 个人覆盖配置模板
+### 用法：复制为同目录下的 user.conf（首次运行 installer\update.bat 会自动生成）。
+### 此文件在 mpv.conf 最末尾被 include，因此可安全覆盖 mpv.conf 与 script-opts.conf 中的任意选项。
+### 更新脚本与 Release 打包均不会覆盖或提交 portable_config/user.conf。
+
+# ========== 1. 代理设置（覆盖 script-opts.conf 中的默认值） ==========
+# 若你的本机代理 HTTP 端口不是 10809（例如 Clash 常用 7897 / 7890），取消下方注释并修改：
+#script-opts-append = proxy_router-proxy=http://127.0.0.1:7897
+
+# 若完全不需要代理，取消下方注释（留空即直连）：
+#script-opts-append = proxy_router-proxy=
+
+# 自定义需要走代理的域名列表（逗号分隔）：
+#script-opts-append = proxy_router-domains=youtube.com,youtu.be,googlevideo.com,ytimg.com,ggpht.com,twitch.tv,ttvnw.net,twitter.com,x.com,twimg.com,nicovideo.jp,vimeo.com,dailymotion.com,google.com,googleapis.com
+
+
+# ========== 2. 常见播放 / 画面 / 字幕个人设置 ==========
+# 窗口初始尺寸：
+#geometry = 1600x900
+
+# 硬件解码模式（如 d3d11va-copy / nvdec-copy / no）：
+#hwdec = auto-copy
+
+# 多显卡手动指定渲染设备：
+#d3d11-adapter = "NVIDIA GeForce RTX 4060"
+
+# 字幕字体与字号：
+#sub-font = "LXGW WenKai Mono Lite"
+#sub-font-size = 48
+
+# 截图保存位置与格式：
+#screenshot-template = "~~desktop/MPV-%P-N%n"
+#screenshot-format = png
+
+# 音频输出设备与最大音量：
+#audio-device = "wasapi/{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}"
+#volume-max = 130

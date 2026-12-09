@@ -71,7 +71,7 @@ $AlwaysExcludeRegex = @(
     '\.(engine|engine\.cache|log|tmp|pdb|pem|crx|bak|orig|rej|pptx|pyc|pyo)$',
     'tsconfig\.tsbuildinfo$',
     '^portable_config\\(_cache|cache|watch_later)\\',
-    '^portable_config\\(saved-props\.json|live-favorites\.json|sub_color_presets\.json|sub_outline_color_presets\.json|bilibili_danmaku_state\.conf|translate_config\.json|playlist_temp\.mpl)$',
+    '^portable_config\\(user\.conf|saved-props\.json|live-favorites\.json|sub_color_presets\.json|sub_outline_color_presets\.json|bilibili_danmaku_state\.conf|translate_config\.json|playlist_temp\.mpl)$',
     '^portable_config\\scripts\\bilibili_danmaku_state\.conf$',
     '^portable_config\\tools\\.*\.lock$',
     '^portable_config\\.*\.(zip|7z|rar)$',

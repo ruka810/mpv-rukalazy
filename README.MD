@@ -158,22 +158,23 @@ powershell -ExecutionPolicy Bypass -File "D:\mpv-rukalazy\portable_config\tools\
 
 ### 代理设置（已升级为分域名自动路由）
 
-代理配置位于 `portable_config/script-opts.conf`：
+代理默认配置位于 `portable_config/script-opts.conf`，**建议将个人修改写入 `portable_config/user.conf`**（可参考 `portable_config/user.conf.example`，首次运行一键更新脚本会自动创建并迁移旧配置；更新时绝不会覆盖 `user.conf`）：
 
 ```ini
 script-opts-append = proxy_router-proxy=http://127.0.0.1:10809
 ```
 
 - **B 站与国内站点**：自动直连，**不开 Clash Verge / 代理也能正常播放和浏览器跳转**。
-- **YouTube / Twitch / X 等海外站点**：自动启用上述代理；若你的代理软件端口不是 `10809`（例如 Clash 默认 `7897` 或 `7890`），只需把这里的端口号改成你的本机端口即可。
-- **完全不需要代理**：将 `proxy_router-proxy=` 留空或注释该行即可。
+- **YouTube / Twitch / X 等海外站点**：自动启用上述代理；若你的代理软件端口不是 `10809`（例如 Clash 默认 `7897` 或 `7890`），在 `portable_config/user.conf` 中写一行 `script-opts-append = proxy_router-proxy=http://127.0.0.1:7897` 即可覆盖。
+- **完全不需要代理**：在 `portable_config/user.conf` 中写 `script-opts-append = proxy_router-proxy=`（留空）即可。
 
 ### 其他常用配置
 
 | 文件 | 作用 |
 | --- | --- |
-| `portable_config/mpv.conf` | 画质、硬件解码、字幕字体、OSD 样式等主配置 |
-| `portable_config/script-opts.conf` | 脚本参数（分域名代理端口、Cookie 桥路径、全局记忆属性、弹幕默认值、Whisper 路径） |
+| `portable_config/user.conf` | **个人覆盖配置（推荐修改此文件）**：放在 `mpv.conf` 最末尾加载，可覆盖任意 `mpv.conf` / `script-opts.conf` 参数，一键更新绝不覆盖 |
+| `portable_config/mpv.conf` | 默认主配置（画质、硬件解码、字幕字体、OSD 样式等） |
+| `portable_config/script-opts.conf` | 默认脚本参数（分域名代理、Cookie 桥路径、全局记忆属性、弹幕默认值等） |
 | `portable_config/input_uosc.conf` | 快捷键（含本项目新增的 `d/q/w/b/[`/`]` 等） |
 | `portable_config/profiles.conf` | 条件配置（按分辨率/帧率/HDR 自动套用） |
 | `portable_config/menu.conf` | 右键菜单项 |
@@ -233,16 +234,29 @@ mpv-rukalazy/
 
 ## 更新、备份与自行打 Release 包
 
-### 备份与更新
+### 一键更新、回滚与备份
 
-**改配置前、更新前，先双击 `installer\backup-config.bat`**：它会把 `mpv.conf`、`script-opts.conf`、`input_uosc.conf`、`menu.conf`、`profiles.conf`、`saved-props.json`、`live-favorites.json`、`sub_color_presets.json`、`sub_outline_color_presets.json` 和 `bilibili_danmaku_state.conf` 按时间戳备份到 `_backup\config-<时间>\`，需要时按原路径拷回即可。
+项目内置了一键更新脚本 **`installer\update.bat`**（底层由 `installer\update.ps1` 驱动）：
 
-| 方式 | 适用 | 做法 |
-| --- | --- | --- |
-| **仓库源码覆盖（推荐日常更新）** | 只更新脚本/配置/着色器，无需重下整包 | 下载仓库 ZIP → 覆盖 `portable_config/`、`installer/`、`docs/`（[教程](docs/使用教程.md#用仓库源码覆盖更新不重下完整包)） |
-| Release 完整包 | 换了 `mpv.exe`、`python`、`vs-plugins` 等底层运行件 | 下载新版标准包 → 解压到新目录 → 拷回备份的个人配置 |
+- **自动保留全部个人数据**：`user.conf`、`saved-props.json`、`live-favorites.json`、`translate_config.json`、`sub_*color_presets.json`、`bilibili_danmaku_state.conf`、`_cache/watch_later/`、`com.mpv_lazy.cookie_bridge.json`、`whisper/`、`DLC-vsNV`（`vs-plugins/vsmlrt-cuda/`）与 `.engine` 缓存**绝不覆盖、绝不删除**。
+- **旧版配置自动迁移**：老用户此前直接改在 `script-opts.conf` / `mpv.conf` 里的代理端口与常见个人设置，更新时会自动迁移到 `portable_config/user.conf`；若改过 `input_uosc.conf` / `menu.conf` / `profiles.conf` 也会在更新结束时高亮列出差异与备份路径。
+- **自动清理废弃文件 + 一键回滚**：升级前自动生成 `_backup\update-<时间>\` 完整快照并自动清理官方已重构/移除的旧脚本（如 `v2.2.0` 废弃的 `bilibili_danmaku.lua`）；遇到任何异常在菜单里选 `[4]` 即可一键还原。
 
-yt-dlp 单独更新：`yt-dlp.exe -U`。
+| 场景 | 做法 |
+| --- | --- |
+| **日常一键更新（推荐）** | 双击 **`installer\update.bat`** → 选 `[1]` 最新稳定版（或 `[2]` `main` 尝鲜版），自动探活系统代理与 `proxy_router-proxy`，几秒完成，可选顺带更新 `yt-dlp.exe` |
+| **大版本底层整包升级 / 离线更新** | 若提示底层运行件升级（或本机不便直连 GitHub），下载新版 `mpv-rukalazy-vX.Y.Z.7z` 或仓库 `.zip` 后，**直接把压缩包拖到 `installer\update.bat` 图标上**即可原地升级，无需重新注册文件关联与浏览器桥 |
+| **一键回滚** | 双击 `installer\update.bat` → 选 `[4]`（或执行 `.\installer\update.ps1 -Rollback`） |
+| **仅手动备份配置** | 双击 `installer\backup-config.bat` 备份个人配置到 `_backup\config-<时间>\` |
+
+> **v2.2.1 及更早老用户首次升级引导**（旧目录中尚无 `installer\update.bat`）：
+> 在你的 `mpv-rukalazy` 根目录打开 PowerShell，粘贴下面一行命令即可原地拉取更新脚本并自动开始升级（开启系统代理时会自动走代理；如需手动指定端口可在 `iwr` 后加 `-Proxy http://127.0.0.1:7897`）：
+>
+> ```powershell
+> [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; iwr https://raw.githubusercontent.com/ruka810/mpv-rukalazy/main/installer/update.ps1 -OutFile installer\update.ps1 -UseBasicParsing; iwr https://raw.githubusercontent.com/ruka810/mpv-rukalazy/main/installer/update.bat -OutFile installer\update.bat -UseBasicParsing; .\installer\update.ps1
+> ```
+
+yt-dlp 单独更新：在 `update.bat` 菜单选 `[3]`，或命令行执行 `yt-dlp.exe -U`。
 
 ### 开发者：构建 Release 压缩包
 

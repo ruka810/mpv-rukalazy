@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "2.2.2",
+  "version": "2.2.3",
   "runtimeEpoch": 1,
   "runtimeNote": "基础运行环境（mpv / Python 3.14 / VapourSynth / Cookie Bridge publish_v13）",
   "legacyObsoleteFiles": [

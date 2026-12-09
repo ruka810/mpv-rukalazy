@@ -83,11 +83,13 @@ end
 local function notify_config_changed()
     mp.commandv('script-message-to', 'whisper_realtime', 'translate-config-changed')
     mp.commandv('script-message-to', 'bilibili_ai_subtitle', 'translate-config-changed')
+    mp.commandv('script-message-to', 'local_subtitle_translate', 'translate-config-changed')
 end
 
 local function notify_clear_cache()
     mp.commandv('script-message-to', 'whisper_realtime', 'translate-cache-clear')
     mp.commandv('script-message-to', 'bilibili_ai_subtitle', 'translate-cache-clear')
+    mp.commandv('script-message-to', 'local_subtitle_translate', 'translate-cache-clear')
 end
 
 local function save_patch(patch)

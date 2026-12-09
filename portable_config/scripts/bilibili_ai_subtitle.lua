@@ -333,10 +333,15 @@ local function parse_meta(stderr)
     return data
 end
 
+local function disable_local_translation()
+    mp.commandv('script-message-to', 'local_subtitle_translate', 'disable')
+end
+
 local function fallback_to_whisper(reason)
     if state.mode ~= nil and state.mode ~= 'whisper' then return end
     state.loading = false
     state.mode = 'whisper'
+    disable_local_translation()
     local text = '无 B站 AI 字幕' .. (reason and reason ~= '' and '（' .. reason .. '）' or '') .. '，已启动 Whisper 实时字幕'
     mp.osd_message(text, 4)
     msg.info('[bilibili_ai_subtitle] fallback to whisper: ' .. tostring(reason))
@@ -391,6 +396,7 @@ local function mount_ai_subtitle(srt, meta, bvid, page)
     end
     state.loading = false
     state.mode = 'ai'
+    disable_local_translation()
     state.generation = state.generation + 1
     local generation = state.generation
     state.srt_path = path
@@ -417,6 +423,7 @@ end
 local function fetch_and_mount(bvid, page)
     abort_job(state.fetch_job)
     state.fetch_job = nil
+    disable_local_translation()
     state.loading = true
     state.generation = state.generation + 1
     local generation = state.generation
@@ -504,6 +511,7 @@ local function toggle()
     local bvid, page = parse_bilibili_video()
     if not bvid then
         state.mode = 'whisper'
+        disable_local_translation()
         mp.commandv('script-binding', 'whisper_realtime/toggle')
         return
     end
@@ -552,8 +560,13 @@ local function translate()
         mp.osd_message('B站 AI字幕翻译：已关闭', 2)
         return
     end
-    -- 非 AI 模式：转发 Whisper 翻译模式切换。
-    mp.commandv('script-binding', 'whisper_realtime/translate')
+    -- 非 AI 模式：Whisper 启用时交给 Whisper；否则优先尝试本地外挂字幕翻译，
+    -- 本地脚本找不到可翻译字幕时会自行转发回 whisper_realtime/translate。
+    if whisper_is_enabled() then
+        mp.commandv('script-binding', 'whisper_realtime/translate')
+    else
+        mp.commandv('script-binding', 'local_subtitle_translate/translate')
+    end
 end
 
 local function close_on_file_change()

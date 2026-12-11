@@ -1226,6 +1226,26 @@ end
 local function volume2db(vol)
 	return 60.0 * math.log(vol / 100.0) / math.log(10.0)
 end
+
+local last_volume_message
+local function update_volume_osd()
+	local volume = mp.get_property_number("volume", 100)
+	local gain_text = "−∞"
+	if volume > 0 and not mp.get_property_bool("mute", false) then
+		local gain = volume2db(volume) + mp.get_property_number("volume-gain", 0)
+		gain_text = math.abs(gain) < 0.05 and "0.0" or string.format("%+.1f", gain)
+	end
+	local message = string.format("音量 %s%%  ·  播放增益 %s dB", mp.get_property_osd("volume"), gain_text)
+	if message == last_volume_message then return end
+	mp.set_property("user-data/input_plus/volume-osd", "\n" .. message)
+	if last_volume_message then mp.osd_message(message) end
+	last_volume_message = message
+end
+
+mp.observe_property("volume", "number", update_volume_osd)
+mp.observe_property("volume-gain", "number", update_volume_osd)
+mp.observe_property("mute", "bool", update_volume_osd)
+
 -- https://github.com/mpv-player/mpv/blob/051ba909b4107240d643e4793efa2ceb714fd1b4/player/audio.c#L175
 local function db2volume(db)
 	return math.exp(math.log(10.0) * (db / 60.0 + 2))
@@ -1239,7 +1259,6 @@ local function volume_add(diff)
 		gain = volume2db(10)
 	end
 	mp.set_property_number("volume", db2volume(gain))
-	mp.osd_message("[input_plus] " .. string.format("音量增益： %+.2f dB", gain))
 end
 
 

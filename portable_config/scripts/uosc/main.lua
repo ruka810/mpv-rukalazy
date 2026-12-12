@@ -556,7 +556,11 @@ function update_margins()
 		bottom = (display.height - timeline.ay) / display.height
 	end
 
-	if causes_margin(top_bar) then top = top_bar.title_by / display.height end
+	if options.adjust_osd_margins and top_bar and top_bar.enabled and top_bar:get_visibility() > 0 then
+		top = math.max(top_bar.ay + top_bar.size, top_bar.title_by) / display.height
+	elseif causes_margin(top_bar) then
+		top = top_bar.title_by / display.height
+	end
 
 	if causes_margin(volume) then
 		if options.volume == 'left' then

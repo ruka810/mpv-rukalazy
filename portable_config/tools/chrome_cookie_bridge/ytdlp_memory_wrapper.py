@@ -145,10 +145,12 @@ def add_youtube_po_provider(argv: list[str]) -> list[str]:
             f"youtubepot-bgutilscript:server_home={server_home}",
             *argv,
         ]
-    # Do not fetch an EJS component pre-emptively.  `web_safari` does not need
-    # it for normal playback, so forcing a GitHub request on every video only
-    # makes startup slower.  An advanced caller may still explicitly request
-    # an EJS component together with another player client.
+    # yt-dlp 2026.12 起 YouTube 的 n-sig 挑战必须依赖 EJS 组件才能解算; 缺组件时
+    # 即使拿到了页面数据, 所有 DASH/HLS 格式也会被丢弃, 只剩封面图(storyboard),
+    # 表现就是"能读到标题但一播就报 Requested format is not available"。
+    # 组件下载后本地缓存, 只有首次会真正访问 GitHub。
+    if not any(value == "--remote-components" or value.startswith("--remote-components=") for value in argv):
+        argv = ["--remote-components", "ejs:github", *argv]
     return argv
 
 

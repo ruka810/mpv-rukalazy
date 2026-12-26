@@ -14,6 +14,7 @@ internal static class Program
     private const string PipeName = "mpv-lazy-chrome-cookie-bridge-v2";
     private const int WebBridgePort = 49814;
     private const string ExtensionOrigin = "chrome-extension://gikjlcfdnjgmdbdnefmknkpndmkfdlhf";
+    private const string CookieMirrorEnvVar = "MPV_LAZY_COOKIE_MIRROR_PATH";
     private static readonly string CookieExportPath = Path.Combine(
         WorkspaceRoot(), "portable_config", "_cache", "cookies", "yt+bilibili.txt");
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
@@ -316,6 +317,7 @@ internal static class Program
                     bilibiliCached = session.HasCachedCookiesFor("bilibili"),
                     youtubeCached = session.HasCachedCookiesFor("youtube"),
                     sessions = session.SessionCount,
+                    mirrorEnabled = !string.IsNullOrWhiteSpace(ResolveCookieMirrorPath()),
                     protocol = BridgeProtocolVersion,
                 }, Json));
                 return;
@@ -536,6 +538,33 @@ internal static class Program
         return offset;
     }
 
+    private static string? ResolveCookieMirrorPath()
+    {
+        var raw = Environment.GetEnvironmentVariable(CookieMirrorEnvVar);
+        if (string.IsNullOrWhiteSpace(raw) && OperatingSystem.IsWindows())
+            raw = Environment.GetEnvironmentVariable(CookieMirrorEnvVar, EnvironmentVariableTarget.User);
+        if (string.IsNullOrWhiteSpace(raw) && OperatingSystem.IsWindows())
+            raw = Environment.GetEnvironmentVariable(CookieMirrorEnvVar, EnvironmentVariableTarget.Machine);
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+
+        raw = raw.Trim().Trim('"').Trim();
+        if (raw.Length == 0) return null;
+
+        try
+        {
+            var expanded = Environment.ExpandEnvironmentVariables(raw);
+            var fullPath = Path.GetFullPath(expanded);
+            var cachePath = Path.GetFullPath(CookieExportPath);
+            if (string.Equals(fullPath, cachePath, StringComparison.OrdinalIgnoreCase))
+                return null;
+            return fullPath;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static string SafeError(Exception error) => error.Message.Replace('\r', ' ').Replace('\n', ' ');
 
     private sealed class WebCookieSession(CancellationToken shutdown)
@@ -550,6 +579,8 @@ internal static class Program
         private readonly ConcurrentDictionary<string, byte> _sessions = new();
         private readonly object _socketLock = new();
         private string? _lastExportedHash;
+        private string? _lastMirroredPath;
+        private string? _lastMirroredHash;
         private WebSocket? _socket;
         private TaskCompletionSource<bool> _connectionReady = NewConnectionSignal();
 
@@ -842,10 +873,13 @@ internal static class Program
             _cookieCache.Clear();
             _cookieCacheTimes.Clear();
             _lastExportedHash = null;
+            _lastMirroredHash = null;
             if (_exportLock.Wait(TimeSpan.FromSeconds(2)))
             {
                 try
                 {
+                    // Only delete the ephemeral cache file; any optional user-configured
+                    // mirror file (MPV_LAZY_COOKIE_MIRROR_PATH) is intentionally preserved.
                     if (File.Exists(CookieExportPath)) File.Delete(CookieExportPath);
                 }
                 catch (Exception error)
@@ -883,23 +917,41 @@ internal static class Program
                 }
                 if (rows.Count == 0) return;
 
-                var output = new StringBuilder();
-                output.AppendLine("# Netscape HTTP Cookie File");
-                output.AppendLine("# Exported locally by mpv Chrome Cookie Bridge (cleared on session exit).");
-                output.AppendLine();
-                foreach (var row in rows.OrderBy(row => row, StringComparer.Ordinal)) output.AppendLine(row);
+                var rowsBody = new StringBuilder();
+                foreach (var row in rows.OrderBy(row => row, StringComparer.Ordinal)) rowsBody.AppendLine(row);
 
-                var serialized = output.ToString();
-                var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(serialized)));
-                if (string.Equals(_lastExportedHash, hash, StringComparison.Ordinal) && File.Exists(CookieExportPath))
-                    return;
+                var bodyText = rowsBody.ToString();
+                var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(bodyText)));
 
-                var directory = Path.GetDirectoryName(CookieExportPath);
-                if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
-                var temporaryPath = CookieExportPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                await File.WriteAllTextAsync(temporaryPath, serialized, new UTF8Encoding(false));
-                File.Move(temporaryPath, CookieExportPath, true);
-                _lastExportedHash = hash;
+                if (!string.Equals(_lastExportedHash, hash, StringComparison.Ordinal) || !File.Exists(CookieExportPath))
+                {
+                    var cacheContent = "# Netscape HTTP Cookie File\r\n"
+                        + "# Exported locally by mpv Chrome Cookie Bridge (cleared on session exit).\r\n\r\n"
+                        + bodyText;
+                    await WriteAtomicTextAsync(CookieExportPath, cacheContent);
+                    _lastExportedHash = hash;
+                }
+
+                var mirrorPath = ResolveCookieMirrorPath();
+                if (!string.IsNullOrWhiteSpace(mirrorPath)
+                    && (!string.Equals(_lastMirroredPath, mirrorPath, StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(_lastMirroredHash, hash, StringComparison.Ordinal)
+                        || !File.Exists(mirrorPath)))
+                {
+                    try
+                    {
+                        var mirrorContent = "# Netscape HTTP Cookie File\r\n"
+                            + "# Exported locally by mpv Chrome Cookie Bridge (persistent mirror).\r\n\r\n"
+                            + bodyText;
+                        await WriteAtomicTextAsync(mirrorPath, mirrorContent);
+                        _lastMirroredPath = mirrorPath;
+                        _lastMirroredHash = hash;
+                    }
+                    catch (Exception error)
+                    {
+                        Diagnostic("cookie-mirror-export: " + error.GetType().Name + " " + error.Message);
+                    }
+                }
             }
             catch (Exception error)
             {
@@ -909,6 +961,15 @@ internal static class Program
             {
                 _exportLock.Release();
             }
+        }
+
+        private static async Task WriteAtomicTextAsync(string targetPath, string content)
+        {
+            var directory = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+            var temporaryPath = targetPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            await File.WriteAllTextAsync(temporaryPath, content, new UTF8Encoding(false));
+            File.Move(temporaryPath, targetPath, true);
         }
 
         private static string? NetscapeCookieRow(JsonElement cookie)

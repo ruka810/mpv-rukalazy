@@ -522,6 +522,61 @@ function Invoke-GitHubApi {
     throw "无法连接 GitHub API ($Url)：$($lastError.Exception.Message)"
 }
 
+# GitHub 匿名 API 每 IP 每小时只有 60 次配额，热门版本发布后容易被刷成 403。
+# 网页与订阅源不受该配额限制，这里作为发版高峰期的备用解析通道。
+function Invoke-WebText {
+    param([string]$Url, [object]$NetCtx)
+
+    $headers = @{ 'User-Agent' = 'mpv-rukalazy-updater/1.0' }
+    $attempts = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($NetCtx.ProxyUrl)) {
+        $attempts.Add($NetCtx.ProxyUrl)
+    }
+    $attempts.Add('')
+
+    $lastError = $null
+    foreach ($p in $attempts) {
+        try {
+            $params = @{
+                Uri        = $Url
+                Headers    = $headers
+                TimeoutSec = 20
+            }
+            if ($PSVersionTable.PSVersion.Major -lt 6) {
+                $params['UseBasicParsing'] = $true
+            }
+            if (-not [string]::IsNullOrWhiteSpace($p)) {
+                $params['Proxy'] = $p
+            }
+            $response = Invoke-WebRequest @params
+            return [string]$response.Content
+        } catch {
+            $lastError = $_
+            if (-not [string]::IsNullOrWhiteSpace($p)) {
+                Write-Warn "通过代理 ($p) 请求 $Url 失败，尝试直连..."
+            }
+        }
+    }
+
+    throw "无法访问 $Url：$($lastError.Exception.Message)"
+}
+
+function Resolve-LatestTagViaAtom {
+    param([object]$NetCtx)
+    $content = Invoke-WebText -Url "https://github.com/$RepoOwner/$RepoName/releases.atom" -NetCtx $NetCtx
+    $match = [regex]::Match($content, '/releases/tag/([^"/]+)')
+    if (-not $match.Success) { throw 'Release 订阅源中没有可用的 Tag' }
+    return $match.Groups[1].Value
+}
+
+function Resolve-MainCommitViaAtom {
+    param([object]$NetCtx)
+    $content = Invoke-WebText -Url "https://github.com/$RepoOwner/$RepoName/commits/main.atom" -NetCtx $NetCtx
+    $match = [regex]::Match($content, 'Grit::Commit/([0-9a-f]{7,40})')
+    if (-not $match.Success) { throw '提交订阅源中没有可用的提交信息' }
+    return $match.Groups[1].Value
+}
+
 function Invoke-FileDownload {
     param([string]$Url, [string]$OutFile, [object]$NetCtx)
     $finalUrl = Format-DownloadUrl $Url
@@ -585,15 +640,29 @@ function Resolve-OnlineTarget {
     }
 
     if ($SelectedChannel -eq 'main') {
-        $commitInfo = Invoke-GitHubApi -Url "https://api.github.com/repos/$RepoOwner/$RepoName/commits/main" -NetCtx $NetCtx
-        $shortSha = $commitInfo.sha.Substring(0, 7)
-        $msgFirstLine = ($commitInfo.commit.message -split "`r?`n")[0]
-        return [PSCustomObject]@{
-            Version     = "main-$shortSha"
-            Channel     = 'main'
-            DownloadUrl = "https://github.com/$RepoOwner/$RepoName/archive/refs/heads/main.zip"
-            ReleaseNote = $msgFirstLine
-            PublishedAt = $commitInfo.commit.committer.date
+        try {
+            $commitInfo = Invoke-GitHubApi -Url "https://api.github.com/repos/$RepoOwner/$RepoName/commits/main" -NetCtx $NetCtx
+            $shortSha = $commitInfo.sha.Substring(0, 7)
+            $msgFirstLine = ($commitInfo.commit.message -split "`r?`n")[0]
+            return [PSCustomObject]@{
+                Version     = "main-$shortSha"
+                Channel     = 'main'
+                DownloadUrl = "https://github.com/$RepoOwner/$RepoName/archive/refs/heads/main.zip"
+                ReleaseNote = $msgFirstLine
+                PublishedAt = $commitInfo.commit.committer.date
+            }
+        } catch {
+            Write-Warn "GitHub API 不可用（$($_.Exception.Message)），改用提交订阅源解析 main..."
+            $sha = Resolve-MainCommitViaAtom -NetCtx $NetCtx
+            $shortSha = $sha.Substring(0, 7)
+            Write-Ok "已通过订阅源获取 main 最新提交：$shortSha"
+            return [PSCustomObject]@{
+                Version     = "main-$shortSha"
+                Channel     = 'main'
+                DownloadUrl = "https://github.com/$RepoOwner/$RepoName/archive/refs/heads/main.zip"
+                ReleaseNote = ''
+                PublishedAt = ''
+            }
         }
     }
 
@@ -609,18 +678,36 @@ function Resolve-OnlineTarget {
             PublishedAt = $rel.published_at
         }
     } catch {
-        Write-Warn "未获取到 Latest Release，回退查询最新 Git Tag..."
-        $tags = Invoke-GitHubApi -Url "https://api.github.com/repos/$RepoOwner/$RepoName/tags?per_page=1" -NetCtx $NetCtx
-        if ($null -eq $tags -or @($tags).Count -eq 0) {
-            throw "仓库尚无可用 Release 或 Tag，请尝试 main 分支通道。"
-        }
-        $firstTag = @($tags)[0].name
-        return [PSCustomObject]@{
-            Version     = $firstTag
-            Channel     = 'stable'
-            DownloadUrl = "https://github.com/$RepoOwner/$RepoName/archive/refs/tags/$firstTag.zip"
-            ReleaseNote = ''
-            PublishedAt = ''
+        $apiError = $_
+        Write-Warn "GitHub API 不可用（$($apiError.Exception.Message)），改用 Release 订阅源解析最新版本..."
+        try {
+            $tagName = Resolve-LatestTagViaAtom -NetCtx $NetCtx
+            Write-Ok "已通过订阅源获取最新版本：$tagName"
+            return [PSCustomObject]@{
+                Version     = $tagName
+                Channel     = 'stable'
+                DownloadUrl = "https://github.com/$RepoOwner/$RepoName/archive/refs/tags/$tagName.zip"
+                ReleaseNote = ''
+                PublishedAt = ''
+            }
+        } catch {
+            Write-Warn "未获取到 Latest Release，回退查询最新 Git Tag..."
+            try {
+                $tags = Invoke-GitHubApi -Url "https://api.github.com/repos/$RepoOwner/$RepoName/tags?per_page=1" -NetCtx $NetCtx
+            } catch {
+                throw "无法获取最新版本信息：$($apiError.Exception.Message)。GitHub 匿名 API 可能已被限流，请稍后重试，或改用 [5] 离线压缩包更新。"
+            }
+            if ($null -eq $tags -or @($tags).Count -eq 0) {
+                throw "仓库尚无可用 Release 或 Tag，请尝试 main 分支通道。"
+            }
+            $firstTag = @($tags)[0].name
+            return [PSCustomObject]@{
+                Version     = $firstTag
+                Channel     = 'stable'
+                DownloadUrl = "https://github.com/$RepoOwner/$RepoName/archive/refs/tags/$firstTag.zip"
+                ReleaseNote = ''
+                PublishedAt = ''
+            }
         }
     }
 }

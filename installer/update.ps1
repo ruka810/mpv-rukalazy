@@ -1453,6 +1453,87 @@ function Invoke-UpdateYtDlp {
     } else {
         Write-Warn "yt-dlp 更新返回退出码 $LASTEXITCODE（可能是网络不通，不影响 mpv 使用）。"
     }
+
+    Update-VendoredYtDlp -NetCtx $NetCtx
+}
+
+# ============================================================
+# 同步更新 Cookie 桥内置的 Python 版 yt-dlp
+# ============================================================
+function Update-VendoredYtDlp {
+    param([object]$NetCtx)
+
+    # mpv 播放 YouTube 时 ytdl_path 指向 Cookie 桥，桥再调用内置 Python 与 vendor/yt_dlp。
+    # 只更新根目录 yt-dlp.exe 不会改变实际解析行为，因此这里把 vendor 一起刷新。
+    $python = Join-Path $Root 'python.exe'
+    $vendor = Join-Path $Root 'portable_config\tools\chrome_cookie_bridge\vendor'
+    $versionFile = Join-Path $vendor 'yt_dlp\version.py'
+    if (-not (Test-Path -LiteralPath $python) -or -not (Test-Path -LiteralPath $versionFile)) {
+        Write-Warn "未找到内置 Python 或 vendor/yt_dlp，跳过 Python 版解析器更新。"
+        return
+    }
+
+    if ($DryRun) {
+        Write-Info "[DryRun] 将同步升级 vendor\yt_dlp（Python 版 yt-dlp）"
+        return
+    }
+
+    $current = ''
+    $rawVersion = Get-Content -LiteralPath $versionFile -Raw -ErrorAction SilentlyContinue
+    if (-not [string]::IsNullOrWhiteSpace($rawVersion) -and $rawVersion -match "__version__\s*=\s*'([^']+)'") {
+        $current = $Matches[1]
+    }
+
+    $tempDir = Join-Path $env:TEMP ('mpv_rukalazy_ytdlp_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+    try {
+        $pipArgs = @('-m', 'pip', 'download', 'yt-dlp', '--no-deps', '--no-cache-dir', '-d', $tempDir)
+        if (-not [string]::IsNullOrWhiteSpace($NetCtx.ProxyUrl)) {
+            $pipArgs += @('--proxy', $NetCtx.ProxyUrl)
+            Write-Info "使用代理下载 Python 版解析器：$($NetCtx.ProxyUrl)"
+        }
+        & $python @pipArgs | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warn "Python 版解析器下载失败（可能是网络不通），保持现有版本。"
+            return
+        }
+
+        $wheel = Get-ChildItem -LiteralPath $tempDir -Filter 'yt_dlp-*.whl' -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending | Select-Object -First 1
+        if ($null -eq $wheel) {
+            Write-Warn "未下载到 yt-dlp wheel，保持现有版本。"
+            return
+        }
+
+        $unpackDir = Join-Path $tempDir 'unpacked'
+        Copy-Item -LiteralPath $wheel.FullName -Destination (Join-Path $tempDir 'package.zip') -Force
+        Expand-Archive -Path (Join-Path $tempDir 'package.zip') -DestinationPath $unpackDir -Force
+
+        $incoming = ''
+        $rawIncoming = Get-Content -LiteralPath (Join-Path $unpackDir 'yt_dlp\version.py') -Raw -ErrorAction SilentlyContinue
+        if (-not [string]::IsNullOrWhiteSpace($rawIncoming) -and $rawIncoming -match "__version__\s*=\s*'([^']+)'") {
+            $incoming = $Matches[1]
+        }
+        if ([string]::IsNullOrWhiteSpace($incoming)) {
+            Write-Warn "无法识别新的 yt-dlp 版本，保持现有版本。"
+            return
+        }
+        if (-not [string]::IsNullOrWhiteSpace($current) -and $current -eq $incoming) {
+            Write-Ok "Python 版 yt-dlp 已是最新（$current）。"
+            return
+        }
+
+        Get-ChildItem -LiteralPath $vendor -Directory -Filter 'yt_dlp' -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+        Get-ChildItem -LiteralPath $vendor -Directory -Filter 'yt_dlp-*.dist-info' -ErrorAction SilentlyContinue |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+        Copy-Item -LiteralPath (Join-Path $unpackDir 'yt_dlp') -Destination $vendor -Recurse -Force
+        Get-ChildItem -LiteralPath $unpackDir -Directory -Filter 'yt_dlp-*.dist-info' -ErrorAction SilentlyContinue |
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $vendor -Recurse -Force }
+        Write-Ok "Python 版 yt-dlp 已从 $current 升级到 $incoming。"
+    } finally {
+        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # ============================================================

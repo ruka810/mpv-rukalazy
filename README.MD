@@ -202,7 +202,8 @@ script-opts-append = proxy_router-proxy=http://127.0.0.1:10809
 | `Ctrl+Shift+←/→/↑/↓` | 微调窗口尺寸（`Alt+1~4` 按屏幕面积缩放） |
 | `I` / `O`、`Ctrl+Shift+i/o` | 普通片段导出 / 带 VF 与着色器渲染导出 |
 | `Ctrl+i` | 查看全部按键 |
-| 右键 | uosc 菜单（画质、滤镜、着色器、轨道、弹幕等） |
+| 右键 | uosc 菜单（画质、滤镜、着色器、轨道、弹幕等）；长按右键 = 2 倍速 |
+| 小键盘 `4` / `6` / `8` / `2` | 后退 / 前进 2 秒、音量 ±1；长按小键盘 `6` = 2 倍速 |
 
 完整按键见 `portable_config/input_uosc.conf`，或在 mpv 里按 `Ctrl+i`。
 

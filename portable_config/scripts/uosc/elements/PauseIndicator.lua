@@ -16,10 +16,17 @@ end
 function PauseIndicator:init_options()
 	self.base_icon_opacity = config.opacity.pause_indicator or (options.pause_indicator == 'flash' and 1) or 0.8
 	self.type = options.pause_indicator
+	self.enabled = self.type == 'flash' or self.type == 'static'
+	if not self.enabled then
+		self:tween_stop()
+		self.paused, self.fadeout, self.opacity = state.pause, false, 0
+		return
+	end
 	self:on_prop_pause()
 end
 
 function PauseIndicator:flash()
+	if not self.enabled then return end
 	-- Can't wait for pause property event listener to set this, because when this is used inside a binding like:
 	-- cycle pause; script-binding uosc/flash-pause-indicator
 	-- The pause event is not fired fast enough, and indicator starts rendering with old icon.
@@ -30,6 +37,7 @@ end
 
 -- Decides whether static indicator should be visible or not.
 function PauseIndicator:decide()
+	if not self.enabled then return end
 	self.paused = mp.get_property_native('pause') -- see flash() for why this line is necessary
 	self.fadeout, self.opacity = self.paused, self.paused and 1 or 0
 	request_render()

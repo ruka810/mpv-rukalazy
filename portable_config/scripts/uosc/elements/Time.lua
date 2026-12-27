@@ -234,7 +234,7 @@ function Time:handle_submit(info)
 		mp.osd_message('输入时间超出视频时长', 2)
 		return
 	end
-	mp.commandv('seek', target, 'absolute+exact')
+	mp.commandv('script-message-to', 'uosc', 'timeline-seek-absolute', tostring(target))
 	self:end_edit()
 end
 

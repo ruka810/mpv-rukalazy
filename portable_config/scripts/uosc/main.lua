@@ -265,7 +265,6 @@ config = {
 	opacity = table_copy(config_defaults.opacity),
 	cursor_leave_fadeout_elements = {'timeline', 'volume', 'top_bar', 'controls'},
 	timeline_step = 1,
-	timeline_step_flag = '',
 }
 
 function update_load_types()
@@ -323,12 +322,9 @@ function update_config()
 	fg, bg = config.color.foreground, config.color.background
 	fgt, bgt = config.color.foreground_text, config.color.background_text
 
-	-- Timeline step
-	do
-		local is_exact = options.timeline_step:sub(-1) == '!'
-		config.timeline_step = tonumber(is_exact and options.timeline_step:sub(1, -2) or options.timeline_step)
-		config.timeline_step_flag = is_exact and 'exact' or 'keyframes'
-	end
+	-- Accept the legacy "!" suffix; all timeline steps now use precise seek.
+	local step = options.timeline_step:gsub('!$', '')
+	config.timeline_step = tonumber(step) or config_defaults.timeline_step
 
 	-- Other
 	update_load_types()
@@ -459,6 +455,13 @@ state = {
 }
 buttons = require('lib/buttons')
 thumbnail = {width = 0, height = 0, disabled = false}
+thumbnail_visible = false
+if options.thumbnail_provider == 'thumb_engine' then
+	mp.observe_property('user-data/thumb_engine/overlay-visible', 'bool', function(_, visible)
+		thumbnail_visible = visible == true
+		request_render()
+	end)
+end
 external = {} -- Properties set by external scripts
 key_binding_overwrites = {} -- Table of key_binding:mpv_command
 Elements = require('elements/Elements')
@@ -850,9 +853,18 @@ mp.register_script_message('timeline-seek-step', function(value)
 	local delta = tonumber(value)
 	if not delta then return end
 	if Elements.timeline then
-		Elements.timeline:keyboard_seek(delta)
+		Elements.timeline:seek_relative(delta)
 	else
 		mp.commandv('seek', delta, 'relative+exact')
+	end
+end)
+mp.register_script_message('timeline-seek-absolute', function(value)
+	local target = tonumber(value)
+	if not target then return end
+	if Elements.timeline then
+		Elements.timeline:seek_target(target)
+	else
+		mp.commandv('seek', target, 'absolute+exact')
 	end
 end)
 
@@ -984,13 +996,19 @@ bind_command('chapters', create_self_updating_menu_opener({
 			items[index] = {
 				title = chapter.title or '',
 				hint = format_time(chapter.time, state.duration),
-				value = index,
+				value = chapter.time,
 				active = index - 1 == current_chapter,
 			}
 		end
 		return items
 	end,
-	on_activate = function(event) mp.commandv('set', 'chapter', tostring(event.value - 1)) end,
+	on_activate = function(event)
+		if Elements.timeline then
+			Elements.timeline:seek_absolute(event.value)
+		else
+			mp.commandv('seek', event.value, 'absolute+exact')
+		end
+	end,
 }))
 bind_command('editions', create_self_updating_menu_opener({
 	title = ulang._edition_list_submenu_title,

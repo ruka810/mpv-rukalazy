@@ -133,6 +133,8 @@ local state = {
 
 	-- seek
 	last_seek_time = nil,
+	warmup_time = nil,
+	file_loaded = false,
 
 	-- dimensions
 	effective_w = options.max_width,
@@ -165,6 +167,13 @@ local state = {
 -- OSC Preview API 状态
 local preview_draw = nil
 local preview_ass = mp.create_osd_overlay("ass-events")
+local overlay_visible = false
+
+local function set_overlay_visible(visible)
+	if overlay_visible == visible then return end
+	overlay_visible = visible
+	mp.set_property_native("user-data/thumb_engine/overlay-visible", visible)
+end
 
 -- 初始化 process 模块
 process.init(state, options, os_name, winapi)
@@ -237,7 +246,8 @@ local function draw(w, h, script)
 		end
 		-- 旧版使用的异步调用可能会导致个别缩略图异常
 		-- mp.command_native_async({name = "overlay-add", id=options.overlay_id, x=cmd_x, y=cmd_y, file=options.tnpath..".bgra", offset=0, fmt="bgra", w=w, h=h, stride=(4*w)}, function() end)
-		mp.command_native({name = "overlay-add", id=options.overlay_id, x=cmd_x, y=cmd_y, file=options.tnpath..".bgra", offset=0, fmt="bgra", w=w, h=h, stride=(4*w), dw=cmd_w, dh=cmd_h})
+		local _, err = mp.command_native({name = "overlay-add", id=options.overlay_id, x=cmd_x, y=cmd_y, file=options.tnpath..".bgra", offset=0, fmt="bgra", w=w, h=h, stride=(4*w), dw=cmd_w, dh=cmd_h})
+		if not err then set_overlay_visible(true) end
 		if preview then
 			local ass = preview_draw.ass or ""
 			local osd_w, osd_h = mp.get_osd_size()
@@ -272,7 +282,21 @@ file_timer = mp.add_periodic_timer(file_check_period, function()
 		if not state.show_thumbnail then
 			file_timer:kill()
 		end
+		local warmup_time = state.warmup_time
+		state.warmup_time = nil
+		if warmup_time and not state.show_thumbnail then
+			state.real_w, state.real_h = nil, nil
+			state.last_seek_time = nil
+		elseif warmup_time and math.abs(state.last_seek_time - warmup_time) >= 0.05 then
+			-- This frame primed the decoder. Request the hovered time before showing an image.
+			state.real_w, state.real_h = nil, nil
+			process.request_seek()
+			return
+		end
 		draw(state.real_w, state.real_h, state.script_name)
+	elseif state.warmup_time and not state.spawned then
+		state.warmup_time = nil
+		file_timer:kill()
 	end
 end)
 file_timer:kill()
@@ -284,7 +308,7 @@ file_timer:kill()
 local activity_timer
 
 local function clear(force_overlay_remove)
-	file_timer:kill()
+	if not state.warmup_time then file_timer:kill() end
 	process.kill_seek_timer()
 	if options.quit_after_inactivity > 0 then
 		if state.show_thumbnail or activity_timer:is_enabled() then
@@ -296,8 +320,27 @@ local function clear(force_overlay_remove)
 	state.last_x = nil
 	state.last_y = nil
 	preview_ass:remove()
+	set_overlay_visible(false)
 	if state.script_name and not force_overlay_remove then return end
 	mp.command_native_async({name = "overlay-remove", id=options.overlay_id}, function() end)
+end
+
+local function prewarm_local_video()
+	local path = state.properties["path"]
+	if not options.spawn_first or options.backend ~= "mpv" or not state.file_loaded
+		or state.spawned or state.disabled or not state.properties["video-params"]
+		or not path or state.properties["demuxer-via-network"]
+		or path:match("^[%w+.-]+://") or path:sub(1, 2) == "\\\\" then
+		return
+	end
+	local time = mp.get_property_number("time-pos", 0)
+	if not mp.get_property_bool("rebase-start-time", true) then
+		time = math.max(0, time - mp.get_property_number("demuxer-start-time", 0))
+	end
+	process.spawn(time)
+	if not state.spawned then return end
+	state.warmup_time = time
+	file_timer:resume()
 end
 
 local function quit()
@@ -308,6 +351,8 @@ local function quit()
 	end
 	process.run("quit")
 	state.spawned = false
+	state.warmup_time = nil
+	state.last_seek_time = nil
 	state.real_w, state.real_h = nil, nil
 	clear()
 end
@@ -321,7 +366,7 @@ state.activity_timer = activity_timer
 -- =============================================================================
 
 local function thumb(time, r_x, r_y, script)
-	if state.disabled then return end
+	if state.disabled or not state.file_loaded then return end
 
 	time = tonumber(time)
 	if time == nil then return end
@@ -339,7 +384,7 @@ local function thumb(time, r_x, r_y, script)
 		state.show_thumbnail = true
 		state.last_x, state.last_y = state.x, state.y
 		-- 从清除状态恢复时不绘制过期的旧缩略图，等待新帧生成
-		if was_showing then
+		if was_showing and (overlay_visible or state.x == nil) then
 			draw(state.real_w, state.real_h, script)
 		end
 	end
@@ -351,12 +396,14 @@ local function thumb(time, r_x, r_y, script)
 		activity_timer:resume()
 	end
 
-	if time == state.last_seek_time then
-		if not was_showing then draw(state.real_w, state.real_h, script) end
+	if state.warmup_time then
+		state.last_seek_time = time
 		return
 	end
+
 	-- 时间差极小时跳过重新seek，避免关键帧seek导致缩略图跳变
-	if state.last_seek_time and math.abs(time - state.last_seek_time) < 0.05 then
+	if state.last_seek_time and math.abs(time - state.last_seek_time) < 0.05
+		and (state.real_w or file_timer:is_enabled()) then
 		if not was_showing then draw(state.real_w, state.real_h, script) end
 		return
 	end
@@ -408,19 +455,20 @@ local function watch_changes()
 			-- mpv doesn't allow us to change output size
 			local seek_time = state.last_seek_time
 			process.run("quit")
+			state.warmup_time = nil
+			state.real_w, state.real_h = nil, nil
 			clear()
-			state.spawned = false
-			process.spawn(seek_time or mp.get_property_number("time-pos", 0))
-			file_timer:resume()
+			if seek_time then
+				state.last_seek_time = nil
+				process.spawn(seek_time)
+				file_timer:resume()
+			end
 		end
 	end
 
 	state.last_has_vid = state.has_vid
 
-	if not state.spawned and not state.disabled and options.spawn_first and resized then
-		process.spawn(mp.get_property_number("time-pos", 0))
-		file_timer:resume()
-	end
+	prewarm_local_video()
 end
 
 local function update_property(name, value)
@@ -467,16 +515,11 @@ local function sync_changes(prop, val)
 	state.dirty = true
 end
 
-local function file_load(skip_batch_cancel)
+local function reset_decoder()
 	preview_draw = nil
+	state.warmup_time = nil
 	clear(true)
-	if not skip_batch_cancel then
-		batch.batch_cancel()
-	end
-	if state.spawned then
-		process.run("quit")
-	end
-	state.spawned = false
+	process.run("quit")
 	state.real_w, state.real_h = nil, nil
 	state.last_real_w, state.last_real_h = nil, nil
 	state.last_seek_time = nil
@@ -484,9 +527,19 @@ local function file_load(skip_batch_cancel)
 		state.info_timer:kill()
 		state.info_timer = nil
 	end
+end
+
+local function file_load(skip_batch_cancel)
+	reset_decoder()
+	state.file_loaded = mp.get_property("path") ~= nil and not mp.get_property_bool("idle-active", true)
+	if not skip_batch_cancel then
+		batch.batch_cancel()
+	end
 
 	helper.calc_dimensions(state, options)
 	info(state.effective_w, state.effective_h)
+	state.dirty = true
+	prewarm_local_video()
 
 	-- always 模式：延迟启动预填充，等待初始属性变化（分辨率等）稳定
 	if options.cache_iframe == "always" and options.backend == "ffmpeg" then
@@ -539,6 +592,10 @@ mp.register_script_message("thumbnail_gen", thumb)
 mp.register_script_message("thumbnail_clr", clear)
 
 mp.register_event("file-loaded", function() file_load() end)
+mp.register_event("end-file", function()
+	state.file_loaded = false
+	reset_decoder()
+end)
 mp.register_event("shutdown", shutdown)
 
 -- 广播批量配置

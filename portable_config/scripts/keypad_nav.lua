@@ -25,8 +25,7 @@ local function flash(element)
 end
 
 local function seek_by(sec)
-	mp.commandv('seek', tostring(sec), 'relative+exact')
-	flash('timeline')
+	mp.commandv('script-message-to', 'uosc', 'timeline-seek-step', tostring(sec))
 end
 
 local function seek_back()

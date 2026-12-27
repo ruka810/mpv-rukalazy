@@ -218,9 +218,8 @@ local function spawn_mpv(time)
 	local async_id
 	async_id = M.subprocess(args, true,
 		function(success, result)
-			if mpv_async_id == async_id then
-				mpv_async_id = nil
-			end
+			if mpv_async_id ~= async_id then return end
+			mpv_async_id = nil
 			dbg("subprocess done success=" .. tostring(success) .. " status=" .. tostring(result and result.status))
 			if success == false or (result.status ~= 0 and result.status ~= -2) then
 				state.spawned = false

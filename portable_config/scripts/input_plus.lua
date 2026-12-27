@@ -152,7 +152,7 @@ local function mouse_single_click()
 		if is_live_playback() then return end
 		if mp.get_property_bool("eof-reached", false) then
 			-- 播放结束后左键单击：从头重新播放
-			mp.commandv("seek", "0", "absolute")
+			mp.commandv("script-message-to", "uosc", "timeline-seek-absolute", "0")
 			mp.set_property_bool("pause", false)
 			return
 		end
@@ -295,7 +295,15 @@ local function chapter_seek_force(step, nat, uosc)
 			mp.commandv("playlist-next", "weak")
 		end
 	else
-		mp.commandv("add", "chapter", step)
+		local chapters = mp.get_property_native("chapter-list", {})
+		local chapter = chapters[chapter_act + 1]
+		if chapter and chapter.time then
+			mp.commandv(
+				"script-message-to", "uosc", "timeline-seek-absolute", tostring(chapter.time)
+			)
+		else
+			mp.commandv("add", "chapter", step)
+		end
 	end
 end
 
@@ -1012,15 +1020,12 @@ end
 
 
 -- 另一种版本 https://github.com/mpv-player/mpv/issues/11589#issuecomment-1513535980
-local function acc_seeking(back, flag)
+local function acc_seeking(back)
 	seek_dur = seek_dur + seek_dur_step
-	if not back then
-		mp.command("seek " .. seek_dur .. " " .. flag)
-	else
-		mp.command("seek -" .. seek_dur .. " " .. flag)
-	end
+	local delta = back and -seek_dur or seek_dur
+	mp.commandv("script-message-to", "uosc", "timeline-seek-step", tostring(delta))
 end
-local function seek_acc(back, alt)
+local function seek_acc(back)
 	local function seek_acc_sub(flag_complex)
 		local evt = flag_complex.event
 		if evt == "up" then
@@ -1030,8 +1035,7 @@ local function seek_acc(back, alt)
 		if evt ~= "repeat" then
 			return
 		end
-		local mode = alt and "exact" or "keyframes"
-		acc_seeking(back, mode)
+		acc_seeking(back)
 	end
 	return seek_acc_sub
 end
@@ -1448,10 +1452,10 @@ mp.add_key_binding(nil, "playlist_tmp_load", playlist_tmp_load)
 mp.add_key_binding(nil, "quit_real", quit_real)
 mp.add_key_binding(nil, "quit_wait", quit_wait)
 
-mp.add_key_binding(nil, "seek_acc", seek_acc(false, false), {complex = true})
-mp.add_key_binding(nil, "seek_acc_back", seek_acc(true, false), {complex = true})
-mp.add_key_binding(nil, "seek_acc_alt", seek_acc(false, true), {complex = true})
-mp.add_key_binding(nil, "seek_acc_back_alt", seek_acc(true, true), {complex = true})
+mp.add_key_binding(nil, "seek_acc", seek_acc(false), {complex = true})
+mp.add_key_binding(nil, "seek_acc_back", seek_acc(true), {complex = true})
+mp.add_key_binding(nil, "seek_acc_alt", seek_acc(false), {complex = true})
+mp.add_key_binding(nil, "seek_acc_back_alt", seek_acc(true), {complex = true})
 
 mp.add_key_binding(nil, "sids_sec_swap", sids_sec_swap)
 

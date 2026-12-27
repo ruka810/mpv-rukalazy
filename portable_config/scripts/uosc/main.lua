@@ -846,6 +846,16 @@ end)
 
 --[[ KEY BINDS ]]
 
+mp.register_script_message('timeline-seek-step', function(value)
+	local delta = tonumber(value)
+	if not delta then return end
+	if Elements.timeline then
+		Elements.timeline:keyboard_seek(delta)
+	else
+		mp.commandv('seek', delta, 'relative+exact')
+	end
+end)
+
 -- Adds a key binding that respects rerouting set by `key_binding_overwrites` table.
 ---@param name string
 ---@param callback fun(event: table)

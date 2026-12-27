@@ -2,11 +2,12 @@ local Element = require('elements/Element')
 
 ---@class Timeline : Element
 local Timeline = class(Element)
+local seek_interval = 1 / 30
 
 function Timeline:new() return Class.new(self) --[[@as Timeline]] end
 function Timeline:init()
 	Element.init(self, 'timeline', {render_order = 5})
-	---@type false|{pause: boolean, distance: number, last: {x: number, y: number}}
+	---@type false|{pause: boolean, distance: number, last: {x: number, y: number}, local_file: boolean}
 	self.pressed = false
 	self.obstructed = false
 	self.size = 0
@@ -21,6 +22,22 @@ function Timeline:init()
 	self.heatmap = nil
 	self.thumb_request_ready = false
 	self.last_thumb_cursor_x = nil
+	self.last_thumb_request = nil
+	self.seek_timer = mp.add_periodic_timer(seek_interval, function()
+		self:pump_local_seek()
+	end)
+	self.seek_timer:kill()
+	self:observe_mp_property('playback-time', 'number', function(_, value)
+		if self.seek_visual_exact and self.seek_visual_target
+			and value and math.abs(value - self.seek_visual_target) < 0.05 then
+			self.seek_visual_exact = false
+			self.seek_visual_target = nil
+			self.seek_visual_deadline = nil
+			if not self.pressed then self.seek_visual_time = nil end
+			if not self.seek_pending then self.seek_timer:kill() end
+			request_render()
+		end
+	end)
 	self.thumb_idle_timer = mp.add_timeout(0.2, function()
 		self.thumb_request_ready = true
 		request_render()
@@ -28,7 +45,14 @@ function Timeline:init()
 	self.thumb_idle_timer:kill()
 	self:register_disposer(function()
 		self.thumb_idle_timer:kill()
+		self:reset_seek_preview()
 		if self._flash_progress_timer then self._flash_progress_timer:kill() end
+	end)
+	self:register_mp_event('playback-restart', function()
+		if self.seek_sent then
+			self.seek_sent.restarted = true
+			self:pump_local_seek()
+		end
 	end)
 
 	self:decide_progress_size()
@@ -40,7 +64,8 @@ function Timeline:init()
 	end)
 	-- Release any dragging and clear heatmap when file gets unloaded
 	self:register_mp_event('end-file', function()
-		self.pressed = false
+		self:reset_seek_preview()
+		self:reset_thumbnail()
 		self.heatmap = nil
 	end)
 end
@@ -50,6 +75,10 @@ function Timeline:get_visibility()
 	if state.clean_mode then return 0 end
 	-- [RUKALAZY END: clean-mode]
 	return math.max(Elements:maybe('controls', 'get_visibility') or 0, Element.get_visibility(self))
+end
+
+function Timeline:is_seek_preview_active()
+	return self.seek_visual_time ~= nil
 end
 
 function Timeline:decide_enabled()
@@ -121,10 +150,14 @@ end
 function Timeline:get_time_at_x(x)
 	local line_width = (options.timeline_style == 'line' and self.line_width - 1 or 0)
 	local time_width = self.width - line_width - 1
-	local fax = (time_width) * state.time / state.duration
-	local fbx = fax + line_width
-	-- time starts 0.5 pixels in
+	if time_width <= 0 then return state.time end
 	x = x - self.ax - 0.5
+	if (self.pressed and self.pressed.local_file) or self.seek_visual_time then
+		-- Invert the center of the drawn line without using the last decoded frame.
+		return state.duration * clamp(0, (x - line_width / 2) / time_width, 1)
+	end
+	local fax = time_width * state.time / state.duration
+	local fbx = fax + line_width
 	if x > fbx then
 		x = x - line_width
 	elseif x > fax then
@@ -134,18 +167,101 @@ function Timeline:get_time_at_x(x)
 	return state.duration * progress
 end
 
-function Timeline:set_from_cursor()
-	if state.time and state.duration then
-		local target = self:get_time_at_x(cursor.x)
-		-- [RUKALAZY START: live-timeline-seek]
-		local source_kind = mp.get_property('user-data/web_source/kind', '')
-		if source_kind == 'bilibili-live' or source_kind == 'youtube-live' then
-			mp.commandv('script-message-to', 'live_refresh', 'timeline-seek', tostring(target))
-		else
-			mp.commandv('seek', target, 'absolute+exact')
-		end
-		-- [RUKALAZY END: live-timeline-seek]
+function Timeline:get_display_time()
+	return self.seek_visual_time or state.time
+end
+
+function Timeline:get_target_from_cursor()
+	if state.time and state.duration and state.duration > 0 then
+		return self:get_time_at_x(cursor.x)
 	end
+end
+
+function Timeline:seek_target(target, flags)
+	-- [RUKALAZY START: live-timeline-seek]
+	local source_kind = mp.get_property('user-data/web_source/kind', '')
+	if source_kind == 'bilibili-live' or source_kind == 'youtube-live' then
+		mp.commandv('script-message-to', 'live_refresh', 'timeline-seek', tostring(target))
+	else
+		mp.commandv('seek', target, flags or 'absolute+exact')
+	end
+	-- [RUKALAZY END: live-timeline-seek]
+end
+
+function Timeline:is_local_seek()
+	return state.path and not state.is_stream and not is_protocol(state.path)
+end
+
+function Timeline:queue_local_seek(target, flag, delay)
+	self.seek_visual_time = target
+	self.seek_visual_exact = flag == 'absolute+exact'
+	self.seek_visual_target = self.seek_visual_exact and target or nil
+	self.seek_visual_deadline = self.seek_visual_exact and (mp.get_time() + 3) or nil
+	self.seek_pending = {target = target, flag = flag, ready_at = mp.get_time() + (delay or 0)}
+	if not self.seek_timer:is_enabled() then self.seek_timer:resume() end
+	self:pump_local_seek()
+	request_render()
+end
+
+function Timeline:pump_local_seek()
+	if not self:is_local_seek() then self:reset_seek_preview(); return end
+	local now = mp.get_time()
+	local sent = self.seek_sent
+	if sent then
+		-- Very short seeks can finish between property notifications.
+		if not sent.restarted and now - sent.at < 2 * seek_interval then return end
+		-- Let the observed playback clock catch up before handing back the line.
+		if not self.seek_pending and sent.flag == 'absolute+exact' and now - sent.at < 0.35 then
+			local landed = mp.get_property_number('playback-time')
+			if landed and state.time and math.abs(landed - state.time) > 0.1 then return end
+		end
+		self.seek_sent = nil
+	end
+	local pending = self.seek_pending
+	if pending then
+		if now < pending.ready_at or now < (self.seek_next_at or 0) then return end
+		self.seek_pending = nil
+		self.seek_next_at = now + seek_interval
+		mp.commandv('seek', pending.target, pending.flag)
+		pending.at = now
+		self.seek_sent = pending
+		return
+	end
+	if self.seek_visual_exact then
+		if self.seek_visual_deadline and now >= self.seek_visual_deadline then
+			self.seek_visual_exact = false
+			self.seek_visual_target = nil
+			self.seek_visual_deadline = nil
+			if not self.pressed then self.seek_visual_time = nil end
+			self.seek_timer:kill()
+			request_render()
+		else
+			return
+		end
+	end
+	self.seek_timer:kill()
+	if not self.pressed then self.seek_visual_time = nil end
+	request_render()
+end
+
+function Timeline:reset_seek_preview()
+	local pressed = self.pressed
+	self.pressed = false
+	self.seek_timer:kill()
+	self.seek_pending, self.seek_sent, self.seek_next_at = nil, nil, nil
+	self.seek_visual_time, self.seek_visual_exact, self.seek_visual_target, self.seek_visual_deadline = nil, false, nil, nil
+	if pressed then mp.set_property_native('pause', pressed.pause) end
+	request_render()
+end
+
+function Timeline:keyboard_seek(delta)
+	if self:is_local_seek() and state.time and state.duration and state.duration > 0 then
+		local target = clamp(0, self:get_display_time() + delta, state.duration)
+		self:queue_local_seek(target, 'absolute+exact')
+	else
+		mp.commandv('seek', delta, 'relative+exact')
+	end
+	self:flash()
 end
 
 function Timeline:clear_thumbnail()
@@ -153,12 +269,24 @@ function Timeline:clear_thumbnail()
 		mp.commandv('script-message-to', options.thumbnail_provider, 'clear')
 		self.has_thumbnail = false
 	end
+	self.last_thumb_request = nil
 end
 
 function Timeline:handle_cursor_down()
-	self.pressed = {pause = state.pause, distance = 0, last = {x = cursor.x, y = cursor.y}}
+	if self.pressed then return end
+	self.pressed = {
+		pause = mp.get_property_bool('pause', false), distance = 0,
+		last = {x = cursor.x, y = cursor.y}, local_file = not not self:is_local_seek(),
+	}
 	mp.set_property_native('pause', true)
-	self:set_from_cursor()
+	local target = self:get_target_from_cursor()
+	if target then
+		if self.pressed.local_file then
+			self:queue_local_seek(target, 'absolute+keyframes')
+		else
+			self:seek_target(target, 'absolute+exact')
+		end
+	end
 end
 function Timeline:on_prop_duration() self:decide_enabled() end
 function Timeline:on_prop_time() self:decide_enabled() end
@@ -173,30 +301,44 @@ function Timeline:on_options()
 	self:decide_progress_size()
 	self:update_dimensions()
 end
-function Timeline:handle_cursor_up()
-	if self.pressed then
-		local dominated = self.pressed.distance >= 5
-		mp.set_property_native('pause', self.pressed.pause)
-		self.pressed = false
-		if options.thumbnail_mode == 'natural' and self.proximity_raw <= 0 and dominated then
-			self.thumb_idle_timer:kill()
-			self.thumb_idle_timer:resume()
-		end
+function Timeline:handle_cursor_up(target)
+	local pressed = self.pressed
+	if not pressed then return end
+	target = target or self:get_target_from_cursor() or self.seek_visual_time
+	self.pressed = false
+	if pressed.local_file and target then
+		-- Refine the last target after the quick preview path.
+		self:queue_local_seek(target, 'absolute+exact')
 	end
+	mp.set_property_native('pause', pressed.pause)
+	if options.thumbnail_mode == 'natural' and self.proximity_raw <= 0 and pressed.distance >= 5 then
+		self.thumb_idle_timer:kill()
+		self.thumb_idle_timer:resume()
+	end
+	request_render()
 end
 function Timeline:on_global_mouse_leave()
 	if self.pressed then
-		mp.set_property_native('pause', self.pressed.pause)
-		self.pressed = false
+		self:handle_cursor_up(self.pressed.local_file and self.seek_visual_time or nil)
 	end
 	self:reset_thumbnail()
+	request_render()
 end
 
 function Timeline:on_global_mouse_move()
 	if self.pressed then
-		self.pressed.distance = self.pressed.distance + get_point_to_point_proximity(self.pressed.last, cursor)
-		self.pressed.last.x, self.pressed.last.y = cursor.x, cursor.y
-		self:set_from_cursor()
+		local pressed = self.pressed
+		local moved_x = pressed.last.x ~= cursor.x
+		pressed.distance = pressed.distance + get_point_to_point_proximity(pressed.last, cursor)
+		pressed.last.x, pressed.last.y = cursor.x, cursor.y
+		local target = moved_x and self:get_target_from_cursor()
+		if target then
+			if pressed.local_file then
+				self:queue_local_seek(target, 'absolute+keyframes')
+			else
+				self:seek_target(target, 'absolute+exact')
+			end
+		end
 	end
 end
 
@@ -257,7 +399,9 @@ function Timeline:render()
 	local timestamp_gap = tooltip_gap
 
 	local spacing = math.max(math.floor((self.size - self.font_size) / 2.5), 4)
-	local progress = state.time / state.duration
+	local display_time = self:get_display_time()
+	local seek_preview = self:is_seek_preview_active()
+	local progress = display_time / state.duration
 	local is_line = options.timeline_style == 'line'
 
 	-- Foreground & Background bar coordinates
@@ -288,7 +432,7 @@ function Timeline:render()
 	-- time to x: calculates x coordinate so that it never lies inside of the line
 	local function t2x(time)
 		local x = time_ax + time_width * time / state.duration
-		return time <= state.time and x or x + line_width
+		return time <= display_time and x or x + line_width
 	end
 
 	-- Background
@@ -331,7 +475,7 @@ function Timeline:render()
 	end
 
 	-- Uncached ranges
-	if state.uncached_ranges then
+	if state.uncached_ranges and not seek_preview then
 		local opts = {size = 80, anchor_y = fby}
 		local texture_char = visibility > 0 and 'b' or 'a'
 		local offset = opts.size / (visibility > 0 and 24 or 28)
@@ -382,7 +526,7 @@ function Timeline:render()
 				-- Find hovered chapter indicator
 				local closest_delta = math.huge
 
-				if self.proximity_raw < diamond_radius_hovered then
+				if not self.pressed and self.proximity_raw < diamond_radius_hovered then
 					for i, chapter in ipairs(state.chapters) do
 						local chapter_x, chapter_y = t2x(chapter.time), fay - 1
 						local cursor_chapter_delta = math.sqrt((cursor.x - chapter_x) ^ 2 + (cursor.y - chapter_y) ^ 2)
@@ -452,8 +596,15 @@ function Timeline:render()
 	-- Time values
 	if text_opacity > 0 then
 		local time_opts = {size = self.font_size, opacity = text_opacity, border = options.text_border * state.scale}
+		local display_time_human = seek_preview and format_time(display_time, state.duration) or state.time_human
+		local destination_time_human = state.destination_time_human
+		if seek_preview and options.destination_time ~= 'total' then
+			local remaining = display_time - state.duration
+			if options.destination_time == 'playtime-remaining' then remaining = remaining / state.speed end
+			destination_time_human = format_time(remaining, state.duration)
+		end
 		-- Upcoming cache time
-		local cache_duration = state.cache_duration and state.cache_duration / state.speed or nil
+		local cache_duration = not seek_preview and state.cache_duration and state.cache_duration / state.speed or nil
 		if cache_duration and options.buffered_time_threshold > 0
 			and cache_duration < options.buffered_time_threshold then
 			local margin = 5 * state.scale
@@ -463,21 +614,21 @@ function Timeline:render()
 			}
 			local human = round(cache_duration) .. 's'
 			local width = text_width(human, cache_opts)
-			local time_width = timestamp_width(state.time_human, time_opts)
-			local time_width_end = timestamp_width(state.destination_time_human, time_opts)
+			local time_width = timestamp_width(display_time_human, time_opts)
+			local time_width_end = timestamp_width(destination_time_human, time_opts)
 			local min_x, max_x = bax + spacing + margin + time_width, bbx - spacing - margin - time_width_end
 			if x < min_x then x = min_x elseif x + width > max_x then x, align = max_x, 6 end
 			draw_timeline_timestamp(x, fcy, align, human, cache_opts)
 		end
 
 		-- Elapsed time
-		if state.time_human then
-			draw_timeline_timestamp(bax + spacing, fcy, 4, state.time_human, time_opts)
+		if display_time_human then
+			draw_timeline_timestamp(bax + spacing, fcy, 4, display_time_human, time_opts)
 		end
 
 		-- End time
-		if state.destination_time_human then
-			draw_timeline_timestamp(bbx - spacing, fcy, 6, state.destination_time_human, time_opts)
+		if destination_time_human then
+			draw_timeline_timestamp(bbx - spacing, fcy, 6, destination_time_human, time_opts)
 		end
 	end
 
@@ -548,7 +699,15 @@ function Timeline:render()
 			})
 			local thumb_seconds = (state.rebase_start_time == false and state.start_time) and
 				(hovered_seconds - state.start_time) or hovered_seconds
-			mp.commandv('script-message-to', options.thumbnail_provider, 'thumb', thumb_seconds, thumb_x, thumb_y)
+			local previous_request = self.last_thumb_request
+			local request_changed = not previous_request
+				or math.abs(thumb_seconds - previous_request.time) >= 0.05
+				or thumb_x ~= previous_request.x
+				or thumb_y ~= previous_request.y
+			if request_changed then
+				mp.commandv('script-message-to', options.thumbnail_provider, 'thumb', thumb_seconds, thumb_x, thumb_y)
+				self.last_thumb_request = {time = thumb_seconds, x = thumb_x, y = thumb_y}
+			end
 			self.has_thumbnail, rendered_thumbnail = true, true
 			tooltip_anchor.ay = ay
 		end

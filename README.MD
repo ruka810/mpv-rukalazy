@@ -8,7 +8,7 @@
 **适用环境**：Windows 10 / 11 64 位；DX12 补帧/超分兼容主流显卡，RTX TensorRT 补帧与 Whisper 的 CUDA 加速需要 NVIDIA 显卡（无 N 卡可用 CPU 运行 Whisper，速度较慢）。
 
 - **详细安装与配置教程：[docs/使用教程.md](docs/使用教程.md)**
-- **下载：请到本仓库的 [Releases](../../releases) 获取完整懒人包（推荐）**
+- **下载**：[标准完整包（最新发布）](https://github.com/ruka810/mpv-rukalazy/releases/latest) · [NVIDIA DLC（可选）](#下载与安装)
 
 > **仓库与 Release 分层说明**：Git 仓库只跟踪源码、配置、脚本、工具、着色器、字体与文档（不含 `mpv.exe`、`yt-dlp.exe`、`Lib/`、`vs-plugins/`、CUDA 运行库、显卡 `.engine` 缓存等二进制大文件）。**只克隆仓库不能直接运行**，首次使用请从 Releases 下载压缩包；已有完整包时可直接用仓库源码覆盖更新脚本与配置。
 
@@ -16,7 +16,7 @@
 
 ## 三步开始
 
-1. **下载解压**：到 [Releases](../../releases) 下载标准版 `mpv-rukalazy-vX.Y.Z.7z`（单文件无需分卷），用 7-Zip 解压到可写目录。
+1. **下载解压**：到 [最新发布页](https://github.com/ruka810/mpv-rukalazy/releases/latest)，在「Assets（资产）」中下载标准版 `mpv-rukalazy-vX.Y.Z.7z`（单文件，无需分卷），用 7-Zip 解压到可写目录。
 2. **安装 ffmpeg**：加入系统 `PATH`（包内不含）。
 3. **按需注册**：文件关联双击 `installer\mpv-register.bat`；要 Cookie 桥 / 浏览器投递再运行对应的 `.ps1`。
 
@@ -96,18 +96,18 @@ B 站视频：弹幕 + uosc 控制栏 + 字幕轨道。
 
 ### 1. 选择并下载 Release 压缩包
 
-为了避免每次下载 3.4 GB 的大体积分卷，Release 包已做**分层精简**（不再打包 3.5 GB 的 `vsmlrt-cuda` 和换卡即失效的本机 `.engine` 缓存）：
+首次使用下载**标准完整包**即可。主包随版本更新，NVIDIA DLC 单独下载，可随主包升级继续使用。
 
-| 包名 | 定位 | 包含内容 | 是否分卷 |
+| 下载项 | 下载链接 | 体积 | 说明 |
 | --- | --- | --- | --- |
-| `mpv-rukalazy-vX.Y.Z.7z` | **标准完整包（推荐）** | 全部基础程序、配置、脚本、着色器、字体、Cookie 桥及 DX12 补帧/超分 ONNX 模型 | **单文件**（无需分卷） |
-| `mpv-rukalazy-vX.Y.Z-lite.7z` | 轻量版（可选） | 在标准版基础上去掉约 488 MB 的 ONNX 模型，适合纯看片/着色器/在线视频用户 | **单文件** |
-| `DLC-vsNV`（可选扩展包） | N 卡 TensorRT 加速 | 仅含 `vs-plugins/vsmlrt-cuda` 与 CUDA 插件（也可直接用上游 `mpv_PlayKit` 的 `DLC-vsNV`），解压覆盖到根目录即可解锁 RTX 滤镜 | 仅扩展包按需分卷 |
+| **标准完整包（推荐）** | [最新发布页](https://github.com/ruka810/mpv-rukalazy/releases/latest) → `mpv-rukalazy-vX.Y.Z.7z` | 以发布页为准 | 单文件，包含 mpv、uosc、B 站 / YouTube 播放、分域名代理、弹幕收发、AI 字幕 / Whisper 桥、字幕翻译、着色器、Cookie 桥、一键更新，以及 MVTools 和 DX12 版 RIFE / DRBA / UAI（含 ONNX 模型，兼容 AMD / Intel / NVIDIA）。 |
+| 轻量版（可选） | 发布页如有 `mpv-rukalazy-vX.Y.Z-lite.7z` 可按需下载 | 以发布页为准 | 单文件，不含补帧与超分的 ONNX 模型，适合以日常播放为主的用户。 |
+| **NVIDIA 扩展包 `DLC-vsNV`（可选，固定资源）** | [第 1 卷 `.001`](https://github.com/ruka810/mpv-rukalazy/releases/download/v2.2.0/mpv-rukalazy-v2.2.0-DLC-vsNV.7z.001) + [第 2 卷 `.002`](https://github.com/ruka810/mpv-rukalazy/releases/download/v2.2.0/mpv-rukalazy-v2.2.0-DLC-vsNV.7z.002) | 1.86 GiB + 648.4 MiB | **需要使用 `RIFE_RTX` / `DRBA_RTX` / `UAI_RTX` 的 NVIDIA 用户才需下载。** 两卷都要下载，文件名中的 `v2.2.0` 是 DLC 自己的版本号。 |
 
-解压到**普通可写目录**（例如 `D:\mpv-rukalazy\`）：
+- **标准包**：用 [7-Zip](https://www.7-zip.org/) 解压到普通可写目录，例如 `D:\mpv-rukalazy\`。避免放在 `C:\Program Files` 或 OneDrive 同步目录，以免影响缓存和日志写入。
+- **DLC**：把 `.001` 和 `.002` 放在同一目录，用 7-Zip 从 `.001` 解压，把其中的 `vs-plugins` 合并到 `mpv.exe` 所在目录。使用标准包自带的 DX12 滤镜无需安装 DLC。
 
-> - 请使用 [7-Zip](https://www.7-zip.org/) 解压；如遇旧版分卷 `.001/.002`，把全部分卷放同目录后右键 `.001` 解压即可。
-> - 不要放到 `C:\Program Files` 或 OneDrive 同步目录；脚本需要在目录内写缓存和日志。
+> **已安装的用户**：平时通过 mpv 右键菜单「关于 → 一键更新」升级；已有 DLC 无需重复下载。
 
 ### 2. 安装必需依赖：ffmpeg
 
@@ -150,7 +150,7 @@ powershell -ExecutionPolicy Bypass -File "D:\mpv-rukalazy\portable_config\tools\
 | Tampermonkey + 投递脚本 | 在浏览器里点按钮，用 mpv 播放网页视频 | 见 [教程 · 浏览器投递](docs/使用教程.md#4-浏览器在-mpv-播放可选) |
 | Node.js 18+ | YouTube PO Token（不装可能影响部分 YouTube 视频） | <https://nodejs.org/>，装完在 `PATH` 中 |
 | whisper.cpp CUDA + 模型 | B 站没有 AI 字幕、本地生肉视频的实时字幕（默认模型 `ggml-large-v3-turbo-q5_0.bin`，574 MB） | 见 [教程 · Whisper](docs/使用教程.md#5-whisper-实时字幕可选) |
-| NVIDIA 显卡驱动 + `DLC-vsNV` | `RIFE_RTX` / `DRBA_RTX` / `UAI_RTX` 与 Whisper CUDA | 见上文 Release 扩展包 |
+| NVIDIA 显卡驱动 + `DLC-vsNV` | `RIFE_RTX` / `DRBA_RTX` / `UAI_RTX` | 见 [下载与安装](#下载与安装) 中的 DLC 两卷链接 |
 
 ---
 

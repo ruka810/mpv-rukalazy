@@ -105,24 +105,36 @@ local function log_error(context, detail)
 end
 
 local function detect_upscale_shader()
-    -- 识别文件名含 x2/x3/x4/Upscale 的超分着色器，返回建议倍数（2/3/4）或 nil
+    -- 精确识别超分着色器倍数（修正 NNEDI3 漏检与 AniSD i4 误判为 4x 的问题）
     local shaders = mp.get_property_native('options/glsl-shaders')
     if type(shaders) ~= 'table' then return nil end
     local best = nil
     for _, shader in ipairs(shaders) do
         if type(shader) == 'string' then
             local name = basename(shader):lower()
-            -- Match scale tokens; win8x4 in NNEDI3 describes a window, not 4x.
-            local factor = name:match('[_%-]x([234])[_%.%-]')
-                or name:match('[_%-]x([234])%.glsl$')
-                or name:match('[_%-]i([234])[_%.%-]')
-            if factor then
-                local n = tonumber(factor)
-                if n and n > 1 then best = math.max(best or 0, n) end
+            local factor = nil
+            if name:find('ani4kv2', 1, true)
+                or name:find('anisd', 1, true)
+                or name:find('nnedi3', 1, true)
+                or name:find('anime4k_upscale', 1, true)
+                or name:find('anime4k_aio', 1, true)
+                or name:find('fsrcnnx', 1, true)
+                or name:find('k7_modernanime', 1, true) then
+                factor = 2
+            else
+                -- 仅匹配明确的 x2/x3/x4 放大倍率（不匹配 i2/i4 等训练代号或 win8x4）
+                local m = name:match('[_%-]x([234])[_%.%-]')
+                    or name:match('[_%-]x([234])%.glsl$')
+                factor = tonumber(m)
             end
+            if factor and factor > 1 then best = math.max(best or 0, factor) end
         end
     end
     return best
+end
+
+local function is_qcom_only_upscale_shader(shader_path)
+    return basename(shader_path):lower():find('qcom_sgeds', 1, true) ~= nil
 end
 
 local function get_vapoursynth_script()
@@ -189,15 +201,28 @@ local function build_render_chain(scale)
         end
     end
 
+    local factor = scale or 1
+    local skipped_qcom = false
     for _, shader in ipairs(mp.get_property_native('options/glsl-shaders') or {}) do
-        local path = mp.command_native({'expand-path', shader})
-        local file, err = io.open(path, 'rb')
-        if not file then return nil, 'Cannot read shader: ' .. tostring(err) end
-        shader_sources[#shader_sources + 1] = file:read('*a')
-        file:close()
+        -- QCOM_SGEDS 仅在输出严格大于输入时触发；1 倍原尺寸导出时必定跳过，直接剔除省去无效 libplacebo 编解码开销
+        if factor <= 1 and is_qcom_only_upscale_shader(shader) then
+            skipped_qcom = true
+        else
+            local path = mp.command_native({'expand-path', shader})
+            local file, err = io.open(path, 'rb')
+            if not file then return nil, 'Cannot read shader: ' .. tostring(err) end
+            shader_sources[#shader_sources + 1] = file:read('*a')
+            file:close()
+        end
     end
 
-    local plan = {has_vs = has_vs, vs_script = has_vs and get_vapoursynth_script() or nil}
+    local plan = {
+        has_vs = has_vs,
+        vs_script = has_vs and get_vapoursynth_script() or nil,
+        scale = factor,
+        has_shaders = #shader_sources > 0,
+        skipped_qcom = skipped_qcom,
+    }
     if #shader_sources > 0 then
         local dir = mp.command_native({'expand-path', '~~/tools'})
         plan.shader_file = dir .. '/capture_shader_' .. os.time() .. '_' .. math.random(10000, 99999) .. '.tmp'
@@ -207,17 +232,294 @@ local function build_render_chain(scale)
         -- One renderer preserves hook ordering and shared intermediate sizes.
         file:write(table.concat(shader_sources, '\n\n'))
         file:close()
-        local factor = scale or 1
         filters[#filters + 1] = 'libplacebo=w=iw*' .. factor .. ':h=ih*' .. factor
             .. ':custom_shader_path=' .. filter_escape(plan.shader_file:gsub('\\', '/'))
     end
-    if #filters == 0 and not has_vs then return nil end
+    if #filters == 0 and not has_vs then
+        if skipped_qcom then
+            return nil, '当前仅启用了 QCOM_主缩放锐化（需放大才生效），原尺寸导出无效果；请先开启超分/修复着色器或补帧，或用 I/O 普通截取'
+        end
+        return nil
+    end
+    local parts = {}
+    if has_vs then parts[#parts + 1] = 'VapourSynth' end
+    if #shader_sources > 0 then
+        parts[#parts + 1] = factor > 1 and (tostring(factor) .. ' 倍超分着色器') or '着色器'
+    end
+    plan.summary = #parts > 0 and table.concat(parts, ' + ') or '滤镜'
     plan.chain = #filters > 0 and table.concat(filters, ',') or nil
     return plan
 end
 
 local function show(message, duration)
     mp.osd_message(message, duration or 2)
+end
+
+-- 独立右上角 ASS 浮动进度卡片（不被常规 OSD 顶掉，导出结束/异常自动移除）
+local progress_overlay = mp.create_osd_overlay('ass-events')
+local progress_state = nil
+
+local function ass_escape(text)
+    return tostring(text or ''):gsub('\\', '\\\239\187\191'):gsub('{', '\\{'):gsub('}', '\\}')
+end
+
+local function format_mmss(sec)
+    sec = math.max(0, math.floor((tonumber(sec) or 0) + 0.5))
+    local h = math.floor(sec / 3600)
+    local m = math.floor((sec % 3600) / 60)
+    local s = sec % 60
+    if h > 0 then
+        return string.format('%d:%02d:%02d', h, m, s)
+    end
+    return string.format('%02d:%02d', m, s)
+end
+
+local function make_temp_path(prefix, ext)
+    local dir = mp.command_native({'expand-path', '~~/tools'})
+    local path = dir .. '/' .. prefix .. '_' .. os.time() .. '_' .. math.random(10000, 99999) .. '.' .. ext
+    track_temp_file(path)
+    return path
+end
+
+local function read_tail(path, max_bytes)
+    local f = io.open(path, 'rb')
+    if not f then return nil end
+    local size = f:seek('end') or 0
+    if size > max_bytes then f:seek('set', size - max_bytes) else f:seek('set', 0) end
+    local content = f:read('*a')
+    f:close()
+    return content
+end
+
+local function parse_ffmpeg_progress(path)
+    local raw = read_tail(path, 4096)
+    if not raw or raw == '' then return nil end
+    local info = {}
+    for line in raw:gmatch('[^\r\n]+') do
+        local k, v = line:match('^([%w_]+)=(.*)$')
+        if k and v then info[k] = trim(v) end
+    end
+    local frame = tonumber(info.frame)
+    local fps = tonumber(info.fps)
+    local out_us = tonumber(info.out_time_us) or tonumber(info.out_time_ms)
+    local speed = info.speed and info.speed:match('^([%d%.]+)x')
+    return {
+        frame = frame,
+        fps = fps,
+        out_sec = (out_us and out_us > 0) and (out_us / 1000000) or nil,
+        speed = tonumber(speed),
+        done = info.progress == 'end',
+    }
+end
+
+local function read_vs_status(path)
+    if not path then return nil end
+    local f = io.open(path, 'rb')
+    if not f then return nil end
+    local raw = f:read('*a')
+    f:close()
+    if not raw or raw == '' then return nil end
+    local parsed = utils.parse_json(raw)
+    return type(parsed) == 'table' and parsed or nil
+end
+
+local function ass_rect_draw(x, y, w, h, r)
+    local x2, y2 = x + w, y + h
+    if not r or r <= 0 then
+        return string.format('m %d %d l %d %d %d %d %d %d', x, y, x2, y, x2, y2, x, y2)
+    end
+    r = math.min(r, math.floor(w / 2), math.floor(h / 2))
+    local c = math.floor(r * 0.55 + 0.5)
+    return string.format(
+        'm %d %d l %d %d b %d %d %d %d %d %d l %d %d b %d %d %d %d %d %d l %d %d b %d %d %d %d %d %d l %d %d b %d %d %d %d %d %d',
+        x + r, y, x2 - r, y, x2 - r + c, y, x2, y + r - c, x2, y + r,
+        x2, y2 - r, x2, y2 - r + c, x2 - r + c, y2, x2 - r, y2,
+        x + r, y2, x + r - c, y2, x, y2 - r + c, x, y2 - r,
+        x, y + r, x, y + r - c, x + r - c, y, x + r, y
+    )
+end
+
+local function render_progress_card()
+    local st = progress_state
+    if not st then return end
+
+    local now = mp.get_time()
+    local elapsed = math.max(0, now - st.start_wall)
+
+    local vs_status = read_vs_status(st.status_file)
+    if vs_status then
+        if tonumber(vs_status.total_frames) and tonumber(vs_status.total_frames) > 0 then
+            st.total_frames = tonumber(vs_status.total_frames)
+        end
+        if type(vs_status.detail) == 'string' and vs_status.detail ~= '' then
+            st.vs_detail = vs_status.detail
+        end
+    end
+
+    local fp = st.progress_file and parse_ffmpeg_progress(st.progress_file) or nil
+    local pct = nil
+    if fp then
+        if fp.done then
+            pct = 1.0
+        elseif st.total_frames and st.total_frames > 0 and fp.frame and fp.frame > 0 then
+            pct = math.min(0.999, fp.frame / st.total_frames)
+        elseif fp.out_sec and st.duration > 0 then
+            pct = math.min(0.999, fp.out_sec / st.duration)
+        end
+        if (fp.frame and fp.frame > 0) or (fp.out_sec and fp.out_sec > 0) then
+            if not st.render_start_wall then st.render_start_wall = now end
+        end
+    end
+
+    local eta_str = nil
+    if pct and pct >= 0.02 and pct < 0.999 then
+        local base_elapsed = st.render_start_wall and math.max(0.2, now - st.render_start_wall) or elapsed
+        local eta = base_elapsed * (1 - pct) / pct
+        eta_str = '预计剩余 ' .. format_mmss(eta)
+    end
+
+    local pct_label = pct and string.format('%.0f%%', math.floor(pct * 100 + 0.5)) or '初始化…'
+    local detail_line
+    if pct and fp then
+        local segs = {}
+        if st.total_frames and fp.frame then
+            segs[#segs + 1] = string.format('%d / %d 帧', math.min(fp.frame, st.total_frames), st.total_frames)
+        elseif fp.out_sec then
+            segs[#segs + 1] = string.format('%s / %s', format_mmss(math.min(fp.out_sec, st.duration)), format_mmss(st.duration))
+        end
+        if fp.fps and fp.fps > 0.1 and st.total_frames then
+            segs[#segs + 1] = string.format('%.1f fps', fp.fps)
+        elseif fp.speed and fp.speed > 0 then
+            segs[#segs + 1] = string.format('%.2f 倍速', fp.speed)
+        end
+        segs[#segs + 1] = eta_str or ('已用 ' .. format_mmss(elapsed))
+        detail_line = table.concat(segs, '  ·  ')
+    else
+        local init_text = st.vs_detail or '正在准备编码与渲染…'
+        detail_line = init_text .. '  ·  已用 ' .. format_mmss(elapsed)
+    end
+
+    local osd_dims = mp.get_property_native('osd-dimensions')
+    local res_x = (type(osd_dims) == 'table' and tonumber(osd_dims.w) and osd_dims.w >= 320) and osd_dims.w or 1280
+    local res_y = (type(osd_dims) == 'table' and tonumber(osd_dims.h) and osd_dims.h >= 240) and osd_dims.h or 720
+    local scale_ui = math.max(0.85, math.min(1.4, res_y / 720))
+
+    local top_bar_bottom = mp.get_property_number('user-data/uosc/top-bar-bottom', 0) or 0
+    local margin = math.floor(18 * scale_ui + 0.5)
+    local card_w = math.min(math.floor(410 * scale_ui + 0.5), res_x - margin * 2)
+    local pad_x = math.floor(14 * scale_ui + 0.5)
+    local pad_y = math.floor(11 * scale_ui + 0.5)
+    local title_fs = math.floor(17 * scale_ui + 0.5)
+    local sub_fs = math.floor(14 * scale_ui + 0.5)
+    local bar_h = math.max(6, math.floor(7 * scale_ui + 0.5))
+    local bar_w = card_w - pad_x * 2
+    local has_note = type(st.note) == 'string' and st.note ~= ''
+    local card_h = pad_y * 2 + title_fs + math.floor(10 * scale_ui) + bar_h + math.floor(10 * scale_ui) + sub_fs
+        + (has_note and (math.floor(6 * scale_ui) + sub_fs) or 0)
+
+    local x = res_x - margin - card_w
+    local y = math.max(margin, math.floor(top_bar_bottom + 12 * scale_ui + 0.5))
+
+    local bar_x = x + pad_x
+    local bar_y = y + pad_y + title_fs + math.floor(9 * scale_ui)
+    local detail_y = bar_y + bar_h + math.floor(8 * scale_ui)
+
+    local events = {}
+    -- 卡片底板 + 细边框
+    events[#events + 1] = string.format(
+        '{\\an7\\pos(0,0)\\bord1\\shad0\\1c&H1C1818&\\1a&H18&\\3c&H524848&\\3a&H40&\\p1}%s{\\p0}',
+        ass_rect_draw(x, y, card_w, card_h, math.floor(8 * scale_ui + 0.5))
+    )
+    -- 标题与右上角百分比
+    events[#events + 1] = string.format(
+        '{\\an7\\pos(%d,%d)\\fnMicrosoft YaHei UI\\fs%d\\b1\\bord0\\shad0\\1c&HF4F2F0&}%s',
+        x + pad_x, y + pad_y, title_fs, ass_escape(st.title)
+    )
+    events[#events + 1] = string.format(
+        '{\\an9\\pos(%d,%d)\\fnMicrosoft YaHei UI\\fs%d\\b1\\bord0\\shad0\\1c&HF0B87C&}%s',
+        x + card_w - pad_x, y + pad_y, title_fs, ass_escape(pct_label)
+    )
+    -- 进度条轨道
+    events[#events + 1] = string.format(
+        '{\\an7\\pos(0,0)\\bord0\\shad0\\1c&H3C3636&\\1a&H10&\\p1}%s{\\p0}',
+        ass_rect_draw(bar_x, bar_y, bar_w, bar_h, math.floor(bar_h / 2))
+    )
+    -- 进度条填充（初始化阶段用滑动高亮条，渲染阶段按百分比填充）
+    if pct then
+        local fill_w = math.max(bar_h, math.floor(bar_w * pct + 0.5))
+        events[#events + 1] = string.format(
+            '{\\an7\\pos(0,0)\\bord0\\shad0\\1c&HE6A85C&\\1a&H00&\\p1}%s{\\p0}',
+            ass_rect_draw(bar_x, bar_y, math.min(bar_w, fill_w), bar_h, math.floor(bar_h / 2))
+        )
+    else
+        local seg_w = math.max(bar_h * 2, math.floor(bar_w * 0.28 + 0.5))
+        local phase = (elapsed * 0.75) % 1.0
+        local seg_x = bar_x + math.floor((bar_w - seg_w) * phase + 0.5)
+        events[#events + 1] = string.format(
+            '{\\an7\\pos(0,0)\\bord0\\shad0\\1c&HBE8C6E&\\1a&H10&\\p1}%s{\\p0}',
+            ass_rect_draw(seg_x, bar_y, seg_w, bar_h, math.floor(bar_h / 2))
+        )
+    end
+    -- 详情行
+    events[#events + 1] = string.format(
+        '{\\an7\\pos(%d,%d)\\fnMicrosoft YaHei UI\\fs%d\\b0\\bord0\\shad0\\1c&HCAC4C0&}%s',
+        x + pad_x, detail_y, sub_fs, ass_escape(detail_line)
+    )
+    if has_note then
+        events[#events + 1] = string.format(
+            '{\\an7\\pos(%d,%d)\\fnMicrosoft YaHei UI\\fs%d\\b0\\bord0\\shad0\\1c&H8CB8E0&}%s',
+            x + pad_x, detail_y + sub_fs + math.floor(5 * scale_ui), sub_fs, ass_escape(st.note)
+        )
+    end
+
+    progress_overlay.res_x = res_x
+    progress_overlay.res_y = res_y
+    progress_overlay.data = table.concat(events, '\n')
+    progress_overlay:update()
+end
+
+local function stop_progress()
+    local st = progress_state
+    progress_state = nil
+    if st then
+        if st.timer then st.timer:kill() end
+        if st.progress_file then remove_temp_file(st.progress_file) end
+        if st.status_file then remove_temp_file(st.status_file) end
+    end
+    progress_overlay:remove()
+end
+
+local function start_progress(opts)
+    stop_progress()
+    local progress_file = make_temp_path('capture_progress', 'tmp')
+    local status_file = opts.use_vs_status and make_temp_path('capture_vs_status', 'tmp') or nil
+    progress_state = {
+        title = opts.title or '正在导出视频片段',
+        note = opts.note,
+        duration = math.max(0.01, tonumber(opts.duration) or 1),
+        start_wall = mp.get_time(),
+        render_start_wall = nil,
+        progress_file = progress_file,
+        status_file = status_file,
+        total_frames = nil,
+        vs_detail = opts.init_detail,
+        timer = nil,
+    }
+    progress_state.timer = mp.add_periodic_timer(0.25, render_progress_card)
+    render_progress_card()
+    return progress_file, status_file
+end
+
+local function reset_progress_for_retry(note)
+    if not progress_state then return nil end
+    if progress_state.progress_file then
+        local f = io.open(progress_state.progress_file, 'wb')
+        if f then f:close() end
+    end
+    progress_state.render_start_wall = nil
+    progress_state.note = note
+    render_progress_card()
+    return progress_state.progress_file
 end
 
 local function run_powershell(mode, extra, callback)
@@ -455,14 +757,19 @@ local function append_subtitle_metadata(args, output_index, record)
     end
 end
 
-local function build_vs_export_args(source, start_time, duration, output, container, embedded, external, incompatible, copy_audio, vf_chain, pipe_name)
+local function build_vs_export_args(source, start_time, duration, output, container, embedded, external, incompatible, copy_audio, vf_chain, pipe_name, progress_file)
     -- 输入 0 = stdin（二进制 y4m），输入 1 = 源文件（音频/内嵌字幕）
     local args = {
         ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+    }
+    if progress_file and progress_file ~= '' then
+        append(args, {'-progress', progress_file, '-stats_period', '0.3'})
+    end
+    append(args, {
         '-i', pipe_name,
         '-ss', string.format('%.6f', start_time), '-t', string.format('%.6f', duration),
         '-i', source,
-    }
+    })
 
     local external_inputs = {}
     for _, record in ipairs(external) do
@@ -516,6 +823,7 @@ local function export_clip_vs(source, start_time, duration, output, container, e
     local job_path = mp.command_native({'expand-path', '~~/tools'})
         .. '/capture_vs_' .. os.time() .. '_' .. math.random(10000, 99999) .. '.tmp'
     local function fallback_to_ffmpeg(reason)
+        stop_progress()
         remove_temp_file(job_path)
         local clean = trim(reason)
         local detail = clean ~= '' and ('（' .. clean .. '）') or ''
@@ -528,11 +836,15 @@ local function export_clip_vs(source, start_time, duration, output, container, e
         })
     end
     local function complete(success, result, audio_reencoded)
+        stop_progress()
         remove_temp_file(job_path)
         resume()
         if success and result and result.status == 0 then
             if clear_state then clear_state() end
-            local suffix = audio_reencoded and '（音频已转换为 AAC）' or ''
+            local notes = {}
+            if vf_chain and vf_chain.skipped_qcom then notes[#notes + 1] = '已跳过原尺寸无效的 QCOM' end
+            if audio_reencoded then notes[#notes + 1] = '音频已转换为 AAC' end
+            local suffix = #notes > 0 and ('（' .. table.concat(notes, '，') .. '）') or ''
             show('视频片段已导出' .. suffix .. '：' .. output, 4)
         else
             log_error('vspipe/ffmpeg export failed', result and (result.stderr or result.error_string) or 'unknown error')
@@ -547,14 +859,24 @@ local function export_clip_vs(source, start_time, duration, output, container, e
         complete(false, {stderr = 'VSPipe.exe not found'})
         return
     end
+    local title = '离线渲染：' .. ((vf_chain and vf_chain.summary) or 'VapourSynth')
+    local note = (vf_chain and vf_chain.skipped_qcom) and '原尺寸导出已跳过无效 QCOM，仅渲染有效滤镜' or nil
+    local progress_file, status_file = start_progress({
+        title = title,
+        note = note,
+        duration = duration,
+        use_vs_status = true,
+        init_detail = '正在启动 VapourSynth…',
+    })
     local function run(copy_audio)
         local job = {
             source = mp.command_native({'normalize-path', source}),
             script = vf_chain.vs_script, vspipe = vspipe,
             start = start_time, duration = duration,
             container_fps = mp.get_property_number('container-fps'),
+            status_file = status_file,
             ffmpeg_args = build_vs_export_args(source, start_time, duration, output, container,
-                embedded, external, incompatible, copy_audio, vf_chain, 'pipe:0'),
+                embedded, external, incompatible, copy_audio, vf_chain, 'pipe:0', progress_file),
         }
         local file, err = io.open(job_path, 'wb')
         if not file then complete(false, {stderr = err}); return end
@@ -572,24 +894,27 @@ local function export_clip_vs(source, start_time, duration, output, container, e
                 fallback_to_ffmpeg(result.stderr)
             elseif copy_audio and (container == 'mp4' or container == 'mov')
                 and result and (result.stderr or ''):match('not currently supported in container') then
+                reset_progress_for_retry('音频格式不兼容当前容器，正在转码 AAC 重试…')
                 run(false)
             else
                 complete(false, result, not copy_audio)
             end
         end)
     end
-    show('正在离线渲染导出（VapourSynth + 着色器）…', 3)
     run(true)
 end
 
-local function build_export_args(source, start_time, duration, output, container, embedded, external, incompatible, copy_audio, vf_chain)
+local function build_export_args(source, start_time, duration, output, container, embedded, external, incompatible, copy_audio, vf_chain, progress_file)
     -- 使用输入端精确寻址（-ss 位于每个 -i 之前），避免长视频从 00:00:00 全程软解；
     -- 输出端配合 -ss 0 丢弃 -c:a copy 带来的负时间戳预卷，保证 MP4/MKV 的内嵌与外挂字幕毫秒级同步。
     local ss_str = string.format('%.6f', start_time)
     local args = {
         ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
-        '-ss', ss_str, '-i', source,
     }
+    if progress_file and progress_file ~= '' then
+        append(args, {'-progress', progress_file, '-stats_period', '0.3'})
+    end
+    append(args, {'-ss', ss_str, '-i', source})
 
     local external_inputs = {}
     for _, record in ipairs(external) do
@@ -647,11 +972,13 @@ end
 
 export_clip = function(source, start_time, duration, output, container, embedded, external, incompatible, resume, vf_chain, clear_state, notice)
     local function complete(success, result, audio_reencoded)
+        stop_progress()
         resume()
         if success and result and result.status == 0 then
             if clear_state then clear_state() end
             local notes = {}
             if notice and notice.done_tag then notes[#notes + 1] = notice.done_tag end
+            if type(vf_chain) == 'table' and vf_chain.skipped_qcom then notes[#notes + 1] = '已跳过原尺寸无效的 QCOM' end
             if audio_reencoded then notes[#notes + 1] = '音频已转换为 AAC' end
             local suffix = #notes > 0 and ('（' .. table.concat(notes, '，') .. '）') or ''
             show('视频片段已导出' .. suffix .. '：' .. output, 4)
@@ -661,8 +988,21 @@ export_clip = function(source, start_time, duration, output, container, embedded
         end
     end
 
+    local title = (type(vf_chain) == 'table' and vf_chain.summary)
+        and ('离线渲染：' .. vf_chain.summary)
+        or '正在导出视频片段'
+    local note = (notice and notice.start_msg)
+        or (type(vf_chain) == 'table' and vf_chain.skipped_qcom and '原尺寸导出已跳过无效 QCOM' or nil)
+    local progress_file = start_progress({
+        title = title,
+        note = note,
+        duration = duration,
+        use_vs_status = false,
+        init_detail = '正在启动 FFmpeg 编码…',
+    })
+
     local function run(copy_audio)
-        local args = build_export_args(source, start_time, duration, output, container, embedded, external, incompatible, copy_audio, vf_chain)
+        local args = build_export_args(source, start_time, duration, output, container, embedded, external, incompatible, copy_audio, vf_chain, progress_file)
         run_tracked_async({
             name = 'subprocess', args = args, capture_stderr = true, playback_only = false,
         }, function(success, result)
@@ -670,7 +1010,7 @@ export_clip = function(source, start_time, duration, output, container, embedded
                 complete(true, result, not copy_audio)
             elseif copy_audio and (container == 'mp4' or container == 'mov')
                 and result and is_container_audio_incompat(result.stderr) then
-                show('正在转换不兼容的音频…', 3)
+                reset_progress_for_retry('音频格式不兼容当前容器，正在转码 AAC 重试…')
                 run(false)
             else
                 complete(false, result, not copy_audio)
@@ -678,7 +1018,6 @@ export_clip = function(source, start_time, duration, output, container, embedded
         end)
     end
 
-    show((notice and notice.start_msg) or '正在导出视频片段…', notice and 4 or 3)
     run(true)
 end
 
@@ -847,6 +1186,7 @@ end)
 
 mp.register_event('shutdown', function()
     abort_all_async_jobs()
+    stop_progress()
     for path in pairs(active_temp_files) do
         os.remove(path)
     end

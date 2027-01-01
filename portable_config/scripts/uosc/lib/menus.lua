@@ -2,6 +2,30 @@
 local rukalazy_menu_meta = require('lib/rukalazy_menu_meta')
 local menu_command_info = rukalazy_menu_meta.menu_command_info
 local refresh_user_menu_states = rukalazy_menu_meta.refresh_user_menu_states
+local rukalazy_menu_refresh_timer = nil
+function refresh_open_user_menu(delay)
+	local function do_refresh()
+		rukalazy_menu_refresh_timer = nil
+		local active_menu = Menu:is_open('menu')
+		if active_menu then
+			active_menu:update_items(get_menu_items())
+		end
+	end
+	if rukalazy_menu_refresh_timer then
+		rukalazy_menu_refresh_timer:kill()
+		rukalazy_menu_refresh_timer = nil
+	end
+	if delay and delay > 0 then
+		rukalazy_menu_refresh_timer = mp.add_timeout(delay, do_refresh)
+	else
+		do_refresh()
+	end
+end
+for _, prop in ipairs({'glsl-shaders', 'vf', 'video-out-params', 'osd-dimensions'}) do
+	mp.observe_property(prop, 'native', function()
+		if Menu:is_open('menu') then refresh_open_user_menu(0.15) end
+	end)
+end
 -- [RUKALAZY END: external-vf-shader-menu-meta]
 
 ---@alias OpenCommandMenuOptions {submenu?: string; mouse_nav?: boolean; anchor_cursor?: boolean; on_close?: string | string[]}
@@ -29,6 +53,11 @@ function open_command_menu(data, opts)
 			-- `alt` modifier should activate without closing the menu.
 			if (event.modifiers == 'alt' or not event.modifiers) and not event.action then
 				run_command(event.value)
+				-- [RUKALAZY START: refresh-user-menu-on-keep-open]
+				if (event.keep_open or event.modifiers == 'alt') and menu.type == 'menu' and Menu:is_open('menu') == menu then
+					refresh_open_user_menu(0.05)
+				end
+				-- [RUKALAZY END: refresh-user-menu-on-keep-open]
 			end
 			-- Convention: Only pure item activations should close the menu.
 			-- Using modifiers or triggering item actions should not.
@@ -692,6 +721,7 @@ function get_menu_items()
 									hint = not is_dummy and keybind_to_human(key) or nil,
 									value = command,
 									tooltip = info and info.tooltip or nil,
+									keep_open = info and info.keep_open or nil,
 									_menu_state = info,
 								}
 								if command == '' then

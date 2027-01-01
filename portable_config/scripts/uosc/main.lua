@@ -1289,6 +1289,31 @@ mp.register_script_message('open-native-dialog', function(json)
 	end)
 end)
 -- [RUKALAZY END: native-dialog-host-message]
+-- [RUKALAZY START: vf-shader-smart-toggle-messages]
+local rukalazy_menu_meta = require('lib/rukalazy_menu_meta')
+mp.register_script_message('rukalazy-shader-toggle', function(path)
+	rukalazy_menu_meta.toggle_shader(path)
+	if refresh_open_user_menu then
+		refresh_open_user_menu()
+		refresh_open_user_menu(0.2)
+	end
+end)
+mp.register_script_message('rukalazy-shader-clear', function()
+	rukalazy_menu_meta.clear_shaders()
+	if refresh_open_user_menu then refresh_open_user_menu() end
+end)
+mp.register_script_message('rukalazy-vf-set', function(vf_name)
+	rukalazy_menu_meta.set_vf(vf_name)
+	if refresh_open_user_menu then
+		refresh_open_user_menu()
+		refresh_open_user_menu(0.25)
+	end
+end)
+mp.register_script_message('rukalazy-vf-clear', function()
+	rukalazy_menu_meta.clear_vf()
+	if refresh_open_user_menu then refresh_open_user_menu() end
+end)
+-- [RUKALAZY END: vf-shader-smart-toggle-messages]
 mp.register_script_message('toggle-elements', function(elements) Elements:toggle(comma_split(elements)) end)
 mp.register_script_message('set-min-visibility', function(visibility, elements)
 	local fraction = tonumber(visibility)

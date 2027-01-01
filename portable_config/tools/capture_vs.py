@@ -69,7 +69,21 @@ def extract_vs_bypass_reason(text):
     return "VapourSynth 滤镜已临时中止。"
 
 
+def write_status(status_file, payload):
+    if not status_file:
+        return
+    try:
+        path = pathlib.Path(status_file)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        pass
+
+
 def export(job):
+    status_file = job.get("status_file")
+    write_status(status_file, {"stage": "init", "detail": "正在读取视频信息与初始化 VapourSynth…"})
     source_info = json.loads(checked([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
         "stream=avg_frame_rate,r_frame_rate", "-of", "json", job["source"],
@@ -88,6 +102,7 @@ def export(job):
     with tempfile.TemporaryDirectory(prefix="mpv-capture-") as temp:
         offline = pathlib.Path(temp) / "offline.vpy"
         offline.write_text(header + original.read_text(encoding="utf-8-sig"), encoding="utf-8")
+        write_status(status_file, {"stage": "init", "detail": "正在加载 VapourSynth 脚本 / 编译模型引擎…"})
         # Keep relative model/import paths relative to the original script.
         try:
             info = checked([job["vspipe"], "--info", str(offline)], cwd=original.parent)
@@ -106,6 +121,13 @@ def export(job):
         end = min(int(frames[1]), math.ceil((job["start"] + job["duration"]) * fps_num / fps_den)) - 1
         if start > end:
             raise RuntimeError("The selected range contains no output frames")
+        total_frames = end - start + 1
+        write_status(status_file, {
+            "stage": "render",
+            "total_frames": total_frames,
+            "fps": fps_num / fps_den,
+            "detail": "正在离线渲染（等待首帧输出…）",
+        })
         vs_args = [job["vspipe"], "-c", "y4m", "--start", str(start), "--end", str(end), str(offline), "-"]
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         with ProcessTreeJob() as proc_job, tempfile.TemporaryFile() as errors:

@@ -92,6 +92,9 @@ function NativeTooltip:new()
 		mp.observe_property('window-minimized', 'bool', function(_, minimized)
 			if minimized then instance:hide() end
 		end)
+		mp.observe_property('focused', 'bool', function(_, focused)
+			if focused == false then instance:hide() end
+		end)
 	end
 
 	return instance
@@ -139,6 +142,7 @@ function NativeTooltip:retry_pending()
 		self.last_payload = self.pending_payload
 		self.pending_payload = nil
 		self.retry_count = 0
+		if request_render then request_render() end
 		return
 	end
 	self.retry_count = self.retry_count + 1
@@ -161,30 +165,28 @@ end
 
 ---@param data {text: string; left: number; right: number; top: number; height: number; osd_width: number; osd_height: number; font_size: number}
 ---@return boolean shown
+---@return boolean pending
 function NativeTooltip:show(data)
-	if not self.available then return false end
+	if not self.available then return false, false end
 	local window_id = mp.get_property_native('window-id')
-	if not window_id or window_id == 0 then return false end
+	if not window_id or window_id == 0 then return false, false end
 
 	data.command = 'show'
 	data.window_id = tostring(window_id)
 	local payload = base64_encode(utils.format_json(data))
-	if self.pending_payload then
-		self:queue_retry(payload)
-		return false
-	end
-	if self.last_payload == payload then return true end
+	if self.last_payload == payload and not self.pending_payload then return true, false end
 
 	self:ensure_started()
 	if self:send(payload) then
 		self.pending_payload = nil
 		self.retry_count = 0
+		if self.retry_timer then self.retry_timer:kill(); self.retry_timer = nil end
 		self.last_payload = payload
-		return true
+		return true, false
 	end
 
 	self:queue_retry(payload)
-	return false
+	return false, true
 end
 
 function NativeTooltip:hide()

@@ -44,8 +44,9 @@ B 站视频：弹幕 + uosc 控制栏 + 字幕轨道。
 | --- | --- |
 | 便携配置 | 全部配置位于 `portable_config/`，换盘、换机器不影响 |
 | uosc 深度定制 | 集成弹幕、字幕颜色、播放模式（顺序/单曲/乱序/列表循环）、纯净模式、窗口置顶、直播画质等入口 |
+| 精确跳转与缩略图 | 进度条/快捷键精确按目标时间定位，打开本地视频自动预热缩略图引擎，拖动响应更流畅 |
 | 字幕颜色面板 | 控制栏一键调色，支持实时预览条、常用颜色收藏夹、一键重置与剪贴板色号粘贴；通过 `saved-props.json` 持久保存（不改写 `mpv.conf`） |
-| 右键菜单提示框 | Win11 圆角深色悬浮提示，自动避让菜单防遮挡，准确标注每个 VF 滤镜与 GLSL 着色器的作用、适用片源与显卡开销 |
+| 右键菜单智能提示 | Win11 圆角深色悬浮提示（支持鼠标与键盘导航、就近弹性换行防遮挡），结构化展示每个 VF 滤镜与着色器的推荐标签、适用场景、开销与触发条件 |
 | 输入法位置修复 | 收藏夹备注采用原生暗色输入框；uosc 搜索框与直播弹幕框同步 Windows 输入法候选框到光标位置 |
 | 嵌入式歌词 | 自动读取内嵌 LRC/纯文本歌词，支持双语同时间戳合并与 `[Chorus]` 标记保留 |
 | 窗口尺寸 OSD | `Ctrl+Shift+方向键` 微调窗口并显示像素尺寸；`Alt+1~4` 按屏幕面积缩放 |
@@ -76,19 +77,33 @@ B 站视频：弹幕 + uosc 控制栏 + 字幕轨道。
 
 ### 画面增强（滤镜与着色器）
 
-- **GLSL 着色器**（`Ctrl+1` ~ `Ctrl+0`，`Ctrl+\`` 清空）：内置 Ani4Kv2、AniSD、FSRCNNX、NNEDI3、Anime4K、k7 Anime、高通 SGEDS、自适应锐化等，悬停菜单项可查看准确说明。
-- **VapourSynth 补帧与 AI 超分**（`!` ~ `&`，`~` 清空）：
+着色器与 VF 滤镜子菜单支持**点击后保持展开并即时刷新状态**，按当前片源与显示尺寸自动标注 **`生效中` / `待机` / `不可用（置灰）`**，同时给出中文 OSD 反馈：
+
+- **GLSL 着色器**（`Ctrl+1` ~ `Ctrl+0`，`Ctrl+\`` 清空）：
+  - **同类超分自动互斥替换**（`Ani4Kv2` / `AniSD` / `FSRCNNX` / `NNEDI3` / `A4K_放大` / `k7 Anime` / `k7 Anime_DT`），避免重复叠加失效或显存暴涨；`A4K_重建` 可自由叠加并自动排在超分之前以节省算力。
+  - **触发条件**：2 倍超分着色器在**画面放大超过 1.2 倍**时自动触发（如 720p/480p 在 1080p 屏，或 1080p 在 2K/4K 屏）；当前未达倍率时允许提前勾选为「待机」，拉大窗口或全屏后自动生效。1:1 原尺寸播放时，`A4K_重建` 与 `自适应锐化lite RT` 会立刻生效。
+- **VapourSynth 补帧与 AI 超分**（`!` ~ `&`，`~` 清空，再点已启用项可直接关闭）：
   - **标准版自带**：`MVTools_快速`（CPU）、`RIFE_DX12` / `DRBA_DX12` / `UAI_DX12`（DirectML/DX12，兼容 A/I/N 卡）。
   - **可选 N 卡扩展包（`DLC-vsNV`）**：额外解锁 `RIFE_RTX` / `DRBA_RTX` / `UAI_RTX`（CUDA + TensorRT 加速）。
+  - **门槛自动拦截**：补帧仅支持 `≤32fps` 片源，UAI 仅支持 `≤1200p` 片源；超限或未安装 `DLC-vsNV` 时自动置灰并拦截无效挂载，避免卡顿或污染保存配置。
+
+| 常见场景 | 推荐选择 | 说明 |
+| --- | --- | --- |
+| 日常全片源轻度提锐 | `POSTKERNEL: QCOM_主缩放锐化 RT`（默认） | 开销极低，画面放大（大于原尺寸）时自动生效 |
+| 1080p 屏看 1080p 糊番 / 原尺寸提锐 | `MAIN: A4K_重建` / `SCALED: 自适应锐化lite RT` | 不依赖放大倍率，1:1 原尺寸立刻生效 |
+| 现代动漫放大（720p→1080p 或 1080p→2K/4K） | `LUMA: Ani4Kv2` 或 `MAIN: k7 Anime_DT` | 前者中负载保真，后者对流媒体偏糊番更利落 |
+| 老番 / ≤480p 低清动漫 | `LUMA: AniSD` 或 `UAI_DX12` / `UAI_RTX` | `AniSD` 实时轻量 2 倍超分；`UAI` 离线级提质但高负载 |
+| 三次元实拍影视 / 泛用片源 | `LUMA: FSRCNNX` 或 `LUMA: NNEDI3` | 自然清晰不过度风格化，`NNEDI3` 抗锯齿极佳 |
+| 24/30fps 动漫或电影补帧 | `DRBA_RTX`（有 DLC 的 N 卡） / `DRBA_DX12` / `MVTools_快速` | DRBA 过渡更稳鬼影更少；核显/老机选 MVTools |
 
 ### 截图与片段导出
 
-| 快捷键 | 功能 |
-| --- | --- |
-| `Ctrl+s` | 原始画面截图（选择位置/格式） |
-| `Ctrl+S` | 渲染截图（带当前 VF 滤镜/着色器与超分倍数） |
-| `I` / `O` | 标记截取起点 / 快速导出片段（输入端精准寻址，MP4/MKV 内嵌与外挂字幕同步） |
-| `Ctrl+Shift+i` / `Ctrl+Shift+o` | 渲染导出起点 / 导出带 VF 补帧与着色器的片段（遇超出 VS 滤镜范围的视频会自动跳过补帧继续导出其余滤镜/着色器） |
+| 快捷键 | 功能 | 说明 |
+| --- | --- | --- |
+| `Ctrl+s` | 原始画面截图 | mpv 秒存当前解码帧（源分辨率，不含字幕/着色器；支持本地、在线视频与补帧后画面） |
+| `Ctrl+Shift+S` | 渲染截图（离线着色器） | 仅本地视频；后台调用 `ffmpeg + libplacebo` 离线渲染当前帧，**不受窗口大小/全屏限制**（开超分直接输出 2 倍分辨率图，不支持补帧 VF） |
+| `I` / `O` | 快速片段截取 | 输入端精准寻址，MP4/MKV 内嵌与外挂字幕同步，导出期间右上角显示实时进度卡片 |
+| `Ctrl+Shift+i` / `Ctrl+Shift+o` | 渲染导出片段（带 VF / 着色器） | 自动按超分着色器输出 2 倍分辨率、跳过原尺寸无效 QCOM；导出期间右上角常驻 **ASS 进度卡片**（阶段、进度条、百分比、帧数/倍速与预计剩余时间） |
 
 ---
 
@@ -265,16 +280,16 @@ yt-dlp 单独更新：在 `update.bat` 菜单选 `[3]`，或命令行执行 `yt-
 
 ```powershell
 # 预览标准版文件清单与体积（不实际压缩）
-.\installer\pack-release.ps1 -Version v1.1.0 -DryRun
+.\installer\pack-release.ps1 -Version v2.2.9 -DryRun
 
-# 打出标准完整单卷包 → _release\mpv-rukalazy-v1.1.0.7z
-.\installer\pack-release.ps1 -Version v1.1.0
+# 打出标准完整单卷包 → _release\mpv-rukalazy-v2.2.9.7z
+.\installer\pack-release.ps1 -Version v2.2.9
 
-# 打出轻量无模型包 → _release\mpv-rukalazy-v1.1.0-lite.7z
-.\installer\pack-release.ps1 -Version v1.1.0 -Mode lite
+# 打出轻量无模型包 → _release\mpv-rukalazy-v2.2.9-lite.7z
+.\installer\pack-release.ps1 -Version v2.2.9 -Mode lite
 
-# 单独打出可选 N 卡 CUDA/TensorRT 扩展包 → _release\mpv-rukalazy-v1.1.0-DLC-vsNV.7z.*
-.\installer\pack-release.ps1 -Version v1.1.0 -Mode cuda-dlc
+# 单独打出可选 N 卡 CUDA/TensorRT 扩展包 → _release\mpv-rukalazy-v2.2.9-DLC-vsNV.7z.*
+.\installer\pack-release.ps1 -Version v2.2.9 -Mode cuda-dlc
 ```
 
 > 建议克隆仓库后执行一次 `git config core.hooksPath .githooks`，启用提交前防呆检查，防止误把运行缓存、个人配置、`.engine` 或二进制大文件提交到 Git。
@@ -297,6 +312,9 @@ B 站已默认直连，不开代理也能正常播放和浏览器投递。如果
 
 **Q：YouTube 链接打不开 / 一直转圈跳不过去？**
 **直接把链接复制下来，在 mpv 里按 `Ctrl+v` 粘贴播放，比等浏览器跳转更快**（合集用 `Ctrl+Shift+v`）。
+
+**Q：为什么 1080p 显示器看 1080p 视频时，超分着色器在菜单里显示灰字或「待机」？**
+超分着色器只在**画面放大超过 1.2 倍**时才需要工作（例如 1080p 屏看 720p/480p 视频，或 2K/4K 屏看 1080p 视频）。1080p 屏看 1080p 原片已是 1:1 像素显示，因此超分自动待机；此时想提升画质可直接开启 1:1 也生效的 `MAIN: A4K_重建`、`SCALED: 自适应锐化lite RT` 或补帧 VF。
 
 **Q：为什么 `RIFE_RTX` / `DRBA_RTX` 没效果，但 `RIFE_DX12` 可用？**
 标准版默认不含 3.5 GB 的 `vsmlrt-cuda` 运行库。如需 RTX TensorRT 加速，请额外下载并覆盖 `DLC-vsNV` 扩展包（仅 NVIDIA 显卡支持）；AMD/Intel 或不想下大扩展包可直接使用 `MVTools_快速` 或 `*_DX12`。

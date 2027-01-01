@@ -1644,6 +1644,7 @@ function Menu:render()
 	local ass = assdraw.ass_new()
 	local icon_size = self.font_size
 	local native_tooltip_visible = false
+	local native_tooltip_wanted = false
 	local stack_bounds = {ax = math.huge, ay = math.huge, bx = -math.huge, by = -math.huge}
 
 	---@param menu MenuStack
@@ -1777,9 +1778,11 @@ function Menu:render()
 				if not is_current then self:activate_menu(menu.id) end
 			end
 
-			local has_background = is_selected or item.active
+			-- [RUKALAZY START: menu-item-standby]
+			local has_background = is_selected or item.active or item.standby
 			local next_item = menu.items[index + 1]
-			local next_is_active = next_item and next_item.active
+			local next_is_active = next_item and (next_item.active or next_item.standby)
+			-- [RUKALAZY END: menu-item-standby]
 			local next_has_background = menu.selected_index == index + 1 or next_is_active
 			local font_color = item.active and fgt or bgt
 			local actions = (is_selected or item.actions_always_visible) and (item.actions or menu.item_actions)
@@ -1802,7 +1805,9 @@ function Menu:render()
 			end
 
 			-- Background
-			local highlight_opacity = 0 + (item.active and 0.8 or 0) + (is_selected and 0.15 or 0)
+			-- [RUKALAZY START: menu-item-standby-bg]
+			local highlight_opacity = 0 + (item.active and 0.8 or (item.standby and 0.24 or 0)) + (is_selected and 0.15 or 0)
+			-- [RUKALAZY END: menu-item-standby-bg]
 			if highlight_opacity > 0 then
 				ass:rect(content_rect.ax, item_ay, content_rect.bx, item_by, {
 					radius = state.radius,
@@ -1942,7 +1947,7 @@ function Menu:render()
 								self:activate_selected_item(shortcut, true)
 							end))
 							if action.tooltip and action.tooltip ~= '' then
-								if native_tooltip:show({
+								local shown, pending = native_tooltip:show({
 									text = action.tooltip,
 									left = bg_rect.ax,
 									right = bg_rect.bx,
@@ -1954,9 +1959,13 @@ function Menu:render()
 									osd_width = display.width,
 									osd_height = display.height,
 									font_size = self.font_size * 0.85,
-								}) then
-									native_tooltip_visible = true
-									action_tooltip_shown = true
+								})
+								if shown or pending then
+									native_tooltip_wanted = true
+									if shown then
+										native_tooltip_visible = true
+										action_tooltip_shown = true
+									end
 								end
 							end
 							blur_action_index = false
@@ -2099,8 +2108,9 @@ function Menu:render()
 
 			-- Windows uses a native popup so the hint can extend beyond the mpv
 			-- client area. Other platforms retain uosc's in-window ASS tooltip.
-			if is_current and self.mouse_nav and is_selected and item.tooltip and not action_tooltip_shown then
-				if native_tooltip:show({
+			-- [RUKALAZY START: menu-tooltip-kb-and-multiline]
+			if is_current and is_selected and item.tooltip and not action_tooltip_shown then
+				local shown, pending = native_tooltip:show({
 					text = item.tooltip,
 					left = bg_rect.ax,
 					right = bg_rect.bx,
@@ -2112,16 +2122,17 @@ function Menu:render()
 					osd_width = display.width,
 					osd_height = display.height,
 					font_size = self.font_size * 0.85,
-				}) then
+				})
+				if shown then
 					native_tooltip_visible = true
+					native_tooltip_wanted = true
 				else
+					if pending then native_tooltip_wanted = true end
 					local tooltip_opts = {size = self.font_size * 0.85}
-					local tooltip_height = self.item_height
-					local tooltip_min_width = self.font_size * 6
-					local tooltip_width = text_width(item.tooltip, tooltip_opts) + self.item_padding * 2
-					local right_space = display.width - bg_rect.bx - self.gap
+					local tooltip_min_width = self.font_size * 8
+					local right_space = display.width - bg_rect.bx - self.gap - 4
 					local left_edge = math.min(bg_rect.ax, stack_bounds.ax)
-					local left_space = left_edge - self.gap
+					local left_space = left_edge - self.gap - 4
 					local available = right_space
 					local use_right = true
 					if available < tooltip_min_width and left_space >= tooltip_min_width then
@@ -2129,9 +2140,27 @@ function Menu:render()
 						use_right = false
 					end
 					if available >= tooltip_min_width then
-						tooltip_width = math.min(tooltip_width, available)
+						local pad_x = self.item_padding
+						local pad_y = math.max(6, round(self.item_padding * 0.6))
+						local max_box_width = math.min(available, math.max(tooltip_min_width, self.font_size * 24))
+						local raw_lines = split(item.tooltip, '\n')
+						local longest_line = 0
+						for _, line in ipairs(raw_lines) do
+							local w = text_width(line, tooltip_opts)
+							if w > longest_line then longest_line = w end
+						end
+						local tooltip_width = math.min(max_box_width, math.max(tooltip_min_width, longest_line + pad_x * 2))
+						local inner_width = math.max(1, tooltip_width - pad_x * 2)
+						local total_lines = 0
+						for _, line in ipairs(raw_lines) do
+							local w = text_width(line, tooltip_opts)
+							total_lines = total_lines + math.max(1, math.ceil(w / inner_width))
+						end
+						local line_height = math.ceil(tooltip_opts.size * 1.38)
+						local tooltip_height = math.max(self.item_height, total_lines * line_height + pad_y * 2)
 						local tooltip_ax = use_right and bg_rect.bx + self.gap or left_edge - self.gap - tooltip_width
-						local tooltip_ay = clamp(0, item_ay, math.max(0, display.height - tooltip_height))
+						local tooltip_ay = clamp(4, item_ay + round((self.item_height - tooltip_height) / 2),
+							math.max(4, display.height - tooltip_height - 4))
 						ass:rect(tooltip_ax, tooltip_ay, tooltip_ax + tooltip_width, tooltip_ay + tooltip_height, {
 							color = bg,
 							opacity = menu_opacity * 0.95,
@@ -2140,18 +2169,23 @@ function Menu:render()
 							border_opacity = menu_opacity * 0.25,
 							radius = state.radius,
 						})
-						ass:txt(tooltip_ax + self.item_padding, tooltip_ay + tooltip_height / 2, 4,
-							ass_escape(item.tooltip), {
+						local escaped_lines = {}
+						for i, line in ipairs(raw_lines) do
+							escaped_lines[i] = ass_escape(line)
+						end
+						ass:txt(tooltip_ax + pad_x, tooltip_ay + pad_y, 7,
+							table.concat(escaped_lines, '\\N'), {
 								size = tooltip_opts.size,
 								color = fg,
-								wrap = 2,
-								clip = '\\clip(' .. tooltip_ax + self.item_padding .. ',' .. tooltip_ay .. ','
-									.. tooltip_ax + tooltip_width - self.item_padding .. ',' .. tooltip_ay + tooltip_height .. ')',
+								wrap = 0,
+								clip = '\\clip(' .. tooltip_ax + pad_x .. ',' .. tooltip_ay + pad_y .. ','
+									.. tooltip_ax + tooltip_width - pad_x .. ',' .. tooltip_ay + tooltip_height - pad_y .. ')',
 								opacity = menu_opacity,
 							})
 					end
 				end
 			end
+			-- [RUKALAZY END: menu-tooltip-kb-and-multiline]
 		end
 
 		-- Menu title or root tabs
@@ -2331,7 +2365,7 @@ function Menu:render()
 	-- Active menu and any previewed descendants are always drawn last.
 	draw_menu(self.current, self.ax, 0)
 
-	if not native_tooltip_visible then native_tooltip:hide() end
+	if not native_tooltip_wanted then native_tooltip:hide() end
 
 	return ass
 end

@@ -977,45 +977,93 @@ public static class UoscNativeTooltip
             return;
         }
 
-        Rectangle screen = Screen.FromPoint(new Point(right, top)).WorkingArea;
+        Rectangle screen = Screen.FromPoint(new Point((left + right) / 2, top + itemHeight / 2)).WorkingArea;
         float pointSize = Math.Max(9.0f, Math.Min(13.5f, NumberValue(data, "font_size") * scale * 0.62f));
         form.SetTextFont(pointSize);
 
         int padX = Math.Max(10, (int)Math.Round(12 * scale));
-        int padY = Math.Max(6, (int)Math.Round(7 * scale));
+        int padY = Math.Max(6, (int)Math.Round(8 * scale));
         int gap = Math.Max(6, (int)Math.Round(6 * scale));
-        int maxWidth = Math.Min(420, Math.Max(220, screen.Width / 3));
+        int maxWidth = Math.Min(460, Math.Max(260, screen.Width / 3));
+        int minSideWidth = Math.Min(maxWidth, Math.Max(220, (int)Math.Round(230 * scale)));
 
-        TextFormatFlags textFlags = TextFormatFlags.WordBreak | TextFormatFlags.NoPadding | TextFormatFlags.TextBoxControl;
+        TextFormatFlags textFlags = TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl;
         Size measured = TextRenderer.MeasureText(text, form.TextLabel.Font,
             new Size(maxWidth - padX * 2, Int32.MaxValue), textFlags);
-        int width = Math.Min(maxWidth, Math.Max(80, measured.Width + padX * 2));
-        Size wrapped = TextRenderer.MeasureText(text, form.TextLabel.Font,
-            new Size(width - padX * 2, Int32.MaxValue), textFlags);
-        int height = Math.Max((int)Math.Round(26 * scale), wrapped.Height + padY * 2);
+        int naturalWidth = Math.Min(maxWidth, Math.Max(120, measured.Width + padX * 2 + 8));
 
-        // 优先放当前菜单右侧；右侧不够则放整个菜单栈最左侧（绝不遮挡父菜单）；再不够放菜单下方/上方。
+        int rightAvail = (screen.Right - 4) - (right + gap);
+        int leftAvail = (stackLeft - gap) - (screen.Left + 4);
+        bool isSubmenu = stackLeft < left - 20;
+
+        int width = naturalWidth;
+        int height;
         int x;
-        int y = top + (itemHeight - height) / 2;
-        if (right + gap + width <= screen.Right - 4)
+        int y;
+
+        // 策略：
+        // 1. 优先贴在当前菜单右侧（支持在 [minSideWidth, naturalWidth] 内弹性收窄换行，避免动辄隔着主菜单甩到最左侧）。
+        // 2. 若当前处于子菜单且右侧实在放不下，优先尝试贴在当前子菜单正下方/正上方（保持视觉就近）。
+        // 3. 否则放整个菜单栈最左侧（绝不遮挡父菜单），最后兜底放下方/上方。
+        if (rightAvail >= Math.Min(naturalWidth, minSideWidth))
         {
+            width = Math.Min(naturalWidth, rightAvail);
+            Size wSize = TextRenderer.MeasureText(text, form.TextLabel.Font, new Size(width - padX * 2, Int32.MaxValue), textFlags);
+            height = Math.Max((int)Math.Round(26 * scale), wSize.Height + padY * 2);
             x = right + gap;
+            y = top + (itemHeight - height) / 2;
         }
-        else if (stackLeft - gap - width >= screen.Left + 4)
+        else if (isSubmenu)
         {
+            width = Math.Min(naturalWidth, Math.Max(minSideWidth, screen.Width - 16));
+            Size wSize = TextRenderer.MeasureText(text, form.TextLabel.Font, new Size(width - padX * 2, Int32.MaxValue), textFlags);
+            height = Math.Max((int)Math.Round(26 * scale), wSize.Height + padY * 2);
+            int belowAvail = (screen.Bottom - 4) - (stackBottom + gap);
+            int aboveAvail = (stackTop - gap) - (screen.Top + 4);
+            if (belowAvail >= height)
+            {
+                x = Math.Max(screen.Left + 4, Math.Min(left, screen.Right - width - 4));
+                y = stackBottom + gap;
+            }
+            else if (aboveAvail >= height)
+            {
+                x = Math.Max(screen.Left + 4, Math.Min(left, screen.Right - width - 4));
+                y = stackTop - gap - height;
+            }
+            else if (leftAvail >= Math.Min(naturalWidth, minSideWidth))
+            {
+                width = Math.Min(naturalWidth, leftAvail);
+                wSize = TextRenderer.MeasureText(text, form.TextLabel.Font, new Size(width - padX * 2, Int32.MaxValue), textFlags);
+                height = Math.Max((int)Math.Round(26 * scale), wSize.Height + padY * 2);
+                x = stackLeft - gap - width;
+                y = top + (itemHeight - height) / 2;
+            }
+            else
+            {
+                x = Math.Max(screen.Left + 4, Math.Min(left, screen.Right - width - 4));
+                y = Math.Max(screen.Top + 4, Math.Min(stackBottom + gap, screen.Bottom - height - 4));
+            }
+        }
+        else if (leftAvail >= Math.Min(naturalWidth, minSideWidth))
+        {
+            width = Math.Min(naturalWidth, leftAvail);
+            Size wSize = TextRenderer.MeasureText(text, form.TextLabel.Font, new Size(width - padX * 2, Int32.MaxValue), textFlags);
+            height = Math.Max((int)Math.Round(26 * scale), wSize.Height + padY * 2);
             x = stackLeft - gap - width;
+            y = top + (itemHeight - height) / 2;
         }
         else
         {
+            width = Math.Min(naturalWidth, Math.Max(minSideWidth, screen.Width - 16));
+            Size wSize = TextRenderer.MeasureText(text, form.TextLabel.Font, new Size(width - padX * 2, Int32.MaxValue), textFlags);
+            height = Math.Max((int)Math.Round(26 * scale), wSize.Height + padY * 2);
             x = Math.Max(screen.Left + 4, Math.Min(left, screen.Right - width - 4));
             if (stackBottom + gap + height <= screen.Bottom - 4)
-            {
                 y = stackBottom + gap;
-            }
             else if (stackTop - gap - height >= screen.Top + 4)
-            {
                 y = stackTop - gap - height;
-            }
+            else
+                y = top + (itemHeight - height) / 2;
         }
         x = Math.Max(screen.Left + 4, Math.Min(x, screen.Right - width - 4));
         y = Math.Max(screen.Top + 4, Math.Min(y, screen.Bottom - height - 4));
